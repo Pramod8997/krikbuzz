@@ -1,0 +1,24 @@
+services:
+  - type: keyvalue
+    name: krikbuzz-redis
+    plan: free
+    region: singapore
+    maxmemoryPolicy: allkeys-lru
+    ipAllowList: []
+
+  - type: web
+    name: krikbuzz-api
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm --filter @krikbuzz/shared build && pnpm --filter @krikbuzz/api build
+    startCommand: pnpm --filter @krikbuzz/api db:migrate && node apps/api/dist/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: krikbuzz-redis
+          property: connectionString

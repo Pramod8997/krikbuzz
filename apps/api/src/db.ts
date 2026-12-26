@@ -73,8 +73,14 @@ export async function createDatabase(): Promise<Database> {
     return db;
   }
 
+  // Preserve libpq sslmode=require semantics in pg v8 so Supabase TLS chains connect cleanly
+  let connectionString = env.DATABASE_URL;
+  if (connectionString.includes("sslmode=require") && !connectionString.includes("uselibpqcompat=")) {
+    connectionString += (connectionString.includes("?") ? "&" : "?") + "uselibpqcompat=true";
+  }
+
   const pool = new pg.Pool({
-    connectionString: env.DATABASE_URL,
+    connectionString,
     max: 15,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 3_000,
