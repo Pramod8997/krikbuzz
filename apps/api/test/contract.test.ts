@@ -2,8 +2,8 @@ import { afterAll, beforeAll, describe, it } from "vitest";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 
-process.env.USE_EMBEDDED_DB = "1";
-process.env.JWT_SECRET = "test-secret-key-min-32-characters-long";
+process.env.USE_EMBEDDED_DB ??= process.env.DATABASE_URL ? "0" : "1";
+process.env.JWT_SECRET ??= "test-secret-key-min-32-characters-long";
 
 import { buildApp, type BuiltApp } from "../src/app.ts";
 
