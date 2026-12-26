@@ -1,0 +1,17 @@
+{
+  "name": "krikbuzz-live",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev:api": "corepack pnpm --filter @krikbuzz/api dev",
+    "dev:web": "corepack pnpm --filter @krikbuzz/web dev",
+    "build": "corepack pnpm -r build",
+    "typecheck": "corepack pnpm -r typecheck",
+    "test:unit": "corepack pnpm --filter @krikbuzz/shared test && corepack pnpm --filter @krikbuzz/api test:unit",
+    "test:contract": "corepack pnpm --filter @krikbuzz/api test:contract",
+    "test:load": "node scripts/load-test.ts",
+    "test:e2e": "playwright test"
+  },
+  "packageManager": "pnpm@12.31.0"
+}

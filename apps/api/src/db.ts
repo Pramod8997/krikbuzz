@@ -1,0 +1,155 @@
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { DEFAULT_DEMO_CONFIG, reduceMatchState } from "@krikbuzz/shared";
+import { hashPassword } from "./auth.ts";
+
+export interface QueryResult<T = Record<string, unknown>> {
+  rows: T[];
+  rowCount: number | null;
+}
+
+export interface Queryable {
+  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<T>>;
+  exec?(sql: string): Promise<void>;
+}
+
+export interface Database extends Queryable {
+  withTx<T>(fn: (tx: Queryable) => Promise<T>): Promise<T>;
+  ping(): Promise<boolean>;
+  close(): Promise<void>;
+}
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+export async function createDatabase(): Promise<Database> {
+  const useEmbedded = process.env.USE_EMBEDDED_DB === "1";
+
+  if (useEmbedded) {
+    // shortcut: in-process PGlite for zero-Docker local tests; unset USE_EMBEDDED_DB and set DATABASE_URL in production
+    const { PGlite } = await import("@electric-sql/pglite");
+    const pglite = new PGlite();
+    await pglite.waitReady;
+    let txQueue: Promise<unknown> = Promise.resolve();
+
+    const db: Database = {
+      async query<T>(sql: string, params?: unknown[]) {
+        const res = await pglite.query<T>(sql, params);
+        return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+      },
+      async withTx<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> {
+        const run = txQueue.then(() =>
+          pglite.transaction(async (tx) =>
+            fn({
+              async query<R>(sql: string, params?: unknown[]) {
+                const res = await tx.query<R>(sql, params);
+                return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+              },
+              async exec(sql: string) {
+                await tx.exec(sql);
+              },
+            })
+          )
+        );
+        txQueue = run.catch(() => {});
+        return run;
+      },
+      async ping() {
+        await pglite.query("SELECT 1");
+        return true;
+      },
+      async close() {
+        await pglite.close();
+      },
+    };
+    await migrateAndSeed(db);
+    return db;
+  }
+
+  const connectionString = process.env.DATABASE_URL ?? "postgres://krikbuzz:krikbuzz@localhost:5432/krikbuzz";
+  const pool = new pg.Pool({ connectionString, max: 20 });
+
+  const db: Database = {
+    async query<T>(sql: string, params?: unknown[]) {
+      const res = await pool.query(sql, params);
+      return { rows: res.rows as T[], rowCount: res.rowCount };
+    },
+    async withTx<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await fn({
+          async query<R>(sql: string, params?: unknown[]) {
+            const res = await client.query(sql, params);
+            return { rows: res.rows as R[], rowCount: res.rowCount };
+          },
+        });
+        await client.query("COMMIT");
+        return result;
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async ping() {
+      await pool.query("SELECT 1");
+      return true;
+    },
+    async close() {
+      await pool.end();
+    },
+  };
+
+  await migrateAndSeed(db);
+  return db;
+}
+
+async function migrateAndSeed(db: Database): Promise<void> {
+  const migrationSql = await readFile(join(__dirname, "../drizzle/0001_init.sql"), "utf8");
+
+  await db.withTx(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(7281904)");
+    if (tx.exec) {
+      await tx.exec(migrationSql);
+    } else {
+      await tx.query(migrationSql);
+    }
+
+    const adminPassword = process.env.ADMIN_SEED_PASSWORD ?? "Admin@1234";
+    const adminHash = await hashPassword(adminPassword);
+    const fanHash = await hashPassword("Fan@1234");
+
+    await tx.query(
+      `INSERT INTO users (email, password_hash, name, role)
+       VALUES ($1, $2, 'Match Admin', 'admin')
+       ON CONFLICT (email) DO NOTHING`,
+      ["admin@krikbuzz.live", adminHash]
+    );
+    await tx.query(
+      `INSERT INTO users (email, password_hash, name, role)
+       VALUES ($1, $2, 'Aarav (Demo Fan)', 'fan')
+       ON CONFLICT (email) DO NOTHING`,
+      ["fan@krikbuzz.live", fanHash]
+    );
+
+    const initialScorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, []);
+    await tx.query(
+      `INSERT INTO matches (id, title, team_a, team_b, team_a_short, team_b_short, format_overs, status, match_epoch, last_seq, current_innings, state_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'live', 1, 0, 1, $8::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        DEFAULT_DEMO_CONFIG.id,
+        DEFAULT_DEMO_CONFIG.title,
+        DEFAULT_DEMO_CONFIG.teamA,
+        DEFAULT_DEMO_CONFIG.teamB,
+        DEFAULT_DEMO_CONFIG.teamAShort,
+        DEFAULT_DEMO_CONFIG.teamBShort,
+        DEFAULT_DEMO_CONFIG.formatOvers,
+        JSON.stringify(initialScorecard),
+      ]
+    );
+  });
+}
