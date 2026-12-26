@@ -11,8 +11,8 @@ services:
     runtime: node
     plan: free
     region: singapore
-    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm --filter @krikbuzz/shared build && pnpm --filter @krikbuzz/api build
-    startCommand: pnpm --filter @krikbuzz/api db:migrate && node apps/api/dist/server.js
+    buildCommand: npx --yes pnpm@12.31.0 install --frozen-lockfile && npx --yes pnpm@12.31.0 --filter @krikbuzz/shared build && npx --yes pnpm@12.31.0 --filter @krikbuzz/api build
+    startCommand: node apps/api/dist/migrate.js && node apps/api/dist/server.js
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
