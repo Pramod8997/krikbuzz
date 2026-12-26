@@ -72,11 +72,19 @@ export function ScoreboardHeader({
 
   useEffect(() => {
     const onScroll = () => {
+      if (window.innerWidth >= 1024) {
+        setCollapsed(false);
+        return;
+      }
       const next = window.scrollY > 120;
       setCollapsed((prev) => (prev === next ? prev : next));
     };
     window.addEventListener("scroll", onScroll, { passive: true });
-    return () => window.removeEventListener("scroll", onScroll);
+    window.addEventListener("resize", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
   }, []);
 
   useEffect(() => {
@@ -136,7 +144,7 @@ export function ScoreboardHeader({
 
   return (
     <>
-      <header className="sticky top-0 z-30 border-b border-border-hairline kb-glass transition-[background-color] duration-200">
+      <header className="sticky top-0 z-40 border-b border-border-hairline bg-bg-canvas/98 backdrop-blur-md transition-[background-color] duration-200">
         {connectionStatus === "offline" && (
           <div
             role="status"

@@ -30,7 +30,12 @@ export class MetricsRegistry {
   }
 
   isViewerActive(): boolean {
-    return this.getActiveWsCount() > 0 || Date.now() - this.lastRestPollAt < 60_000;
+    return this.getActiveWsCount() > 0 || Date.now() - this.lastRestPollAt < 45_000;
+  }
+
+  isSimDemandActive(): boolean {
+    // Only auto-advance balls while a WS viewer is watching or within 20s of an explicit API poll
+    return this.getActiveWsCount() > 0 || Date.now() - this.lastRestPollAt < 20_000;
   }
 
   setActiveWs(matchId: string, count: number): void {

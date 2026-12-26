@@ -68,6 +68,17 @@ describe("Frozen API & WebSocket contract tests", () => {
     });
     assert.equal(unknownLogin.status, 401);
 
+    const unauthMe = await fetch(`${baseUrl}/api/auth/me`);
+    assert.equal(unauthMe.status, 401);
+
+    const authMe = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { authorization: `Bearer ${signupData.token}` },
+    });
+    assert.equal(authMe.status, 200);
+    const authMeBody = (await authMe.json()) as { user: { email: string; role: string } };
+    assert.equal(authMeBody.user.email, "testfan@example.com");
+    assert.equal(authMeBody.user.role, "fan");
+
     const unauthSim = await fetch(`${baseUrl}/api/matches/demo/simulate`, { method: "POST" });
     assert.equal(unauthSim.status, 401);
 
@@ -193,6 +204,13 @@ describe("Frozen API & WebSocket contract tests", () => {
     });
     assert.equal(abuseRes.status, 422);
 
+    const regionalAbuseRes = await fetch(`${baseUrl}/api/matches/demo/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminData.token}` },
+      body: JSON.stringify({ text: "sule maqane" }),
+    });
+    assert.equal(regionalAbuseRes.status, 422);
+
     for (let i = 1; i <= 4; i++) {
       const okChat = await fetch(`${baseUrl}/api/matches/demo/chat`, {
         method: "POST",
@@ -220,6 +238,27 @@ describe("Frozen API & WebSocket contract tests", () => {
     assert.equal(askTopBody.grounded, true);
     assert.equal(askTopBody.refused, false);
     assert.ok(askTopBody.evidence.length > 0);
+
+    const askBowler = await fetch(`${baseUrl}/api/matches/demo/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question: "who is bowling" }),
+    });
+    assert.equal(askBowler.status, 200);
+    const askBowlerBody = (await askBowler.json()) as { grounded: boolean; refused: boolean; answer: string };
+    assert.equal(askBowlerBody.grounded, true);
+    assert.equal(askBowlerBody.refused, false);
+    assert.match(askBowlerBody.answer, /Starc|Hazlewood/i);
+
+    const askUnknownEntity = await fetch(`${baseUrl}/api/matches/demo/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question: "who is the king" }),
+    });
+    assert.equal(askUnknownEntity.status, 200);
+    const askUnknownBody = (await askUnknownEntity.json()) as { grounded: boolean; refused: boolean };
+    assert.equal(askUnknownBody.grounded, true);
+    assert.equal(askUnknownBody.refused, true);
 
     const askWeather = await fetch(`${baseUrl}/api/matches/demo/ask`, {
       method: "POST",
@@ -362,6 +401,18 @@ describe("Frozen API & WebSocket contract tests", () => {
     const metricsText = await metricsRes.text();
     assert.ok(metricsText.includes("krikbuzz_ws_connections_active"));
     assert.ok(metricsText.includes("krikbuzz_ws_replays_total"));
+
+    // Chat persists across match epoch resets
+    const resetRes = await fetch(`${baseUrl}/api/matches/demo/simulate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminData.token}` },
+      body: JSON.stringify({ action: "reset" }),
+    });
+    assert.equal(resetRes.status, 200);
+    const chatPersistRes = await fetch(`${baseUrl}/api/matches/demo/chat?limit=50`);
+    assert.equal(chatPersistRes.status, 200);
+    const chatPersistBody = (await chatPersistRes.json()) as { messages: Array<{ text: string }> };
+    assert.ok(chatPersistBody.messages.some((m) => m.text === "Great boundary #1!"));
 
     // Admin brute-force lockout (5 failed logins -> 15 min lock -> 429)
     for (let i = 0; i < 5; i++) {

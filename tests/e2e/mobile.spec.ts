@@ -138,3 +138,91 @@ test("Mobile 390x844 full fan journey + offline airplane-mode catch-up", async (
     await simulateCommand(adminToken, { action: "resume" }).catch(() => undefined);
   }
 });
+
+test("Desktop 1280x800 fixed columns, Ask AI intent accuracy, auth persistence, and chat persistence", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const adminToken = await loginAdmin();
+  await simulateCommand(adminToken, { action: "pause" });
+  await simulateCommand(adminToken, { action: "reset" });
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error" && !msg.text().includes("422")) consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  try {
+    await simulateCommand(adminToken, { forceEvent: "four" });
+    await simulateCommand(adminToken, { forceEvent: "six" });
+
+    await page.goto("/");
+    const header = page.locator("header");
+    const main = page.locator("main");
+    const aside = page.locator('aside[aria-label="Fan chat and Ask AI"]');
+    await expect(header).toContainText("IND");
+    await expect(header).toContainText("10/0");
+    await expect(aside).toBeVisible();
+
+    const headerBox = await header.boundingBox();
+    const mainBox = await main.boundingBox();
+    expect(headerBox).not.toBeNull();
+    expect(mainBox).not.toBeNull();
+    expect(headerBox!.y + headerBox!.height).toBeLessThanOrEqual(mainBox!.y + 2);
+
+    const overflowMetrics = await page.evaluate(() => ({
+      scrollHeight: document.documentElement.scrollHeight,
+      clientHeight: document.documentElement.clientHeight,
+    }));
+    expect(overflowMetrics.scrollHeight).toBeLessThanOrEqual(overflowMetrics.clientHeight + 2);
+
+    // Sign up fan & verify reload persists fan session
+    await header.getByRole("button", { name: /Sign in/i }).click();
+    const authDialog = page.getByRole("dialog");
+    await authDialog.getByRole("button", { name: /Need an account\? Sign up/i }).click();
+    const email = `e2e-desktop-${Date.now()}@example.com`;
+    await authDialog.getByLabel("Display Name").fill("Desktop Fan");
+    await authDialog.getByLabel("Email").fill(email);
+    await authDialog.getByLabel("Password").fill("Password123!");
+    await authDialog.getByRole("button", { name: /Create Fan Account/i }).click();
+    await expect(authDialog).toBeHidden();
+    await expect(header.getByRole("button", { name: "Sign out" })).toContainText("Desktop");
+
+    await page.reload();
+    await expect(header.getByRole("button", { name: "Sign out" })).toContainText("Desktop");
+
+    // Chat send + regional abuse rejection + persistence across match epoch reset
+    const chatInput = aside.getByLabel("Fan chat message");
+    const cleanText = `Clean boundary desktop ${Date.now()}`;
+    await chatInput.fill(cleanText);
+    await aside.getByRole("button", { name: "Send message" }).click();
+    await expect(aside.getByText(cleanText)).toBeVisible();
+
+    await chatInput.fill("sule maqane");
+    await aside.getByRole("button", { name: "Send message" }).click();
+    await expect(aside.getByRole("alert")).toBeVisible();
+
+    await simulateCommand(adminToken, { action: "reset" });
+    await simulateCommand(adminToken, { forceEvent: "four" });
+    await page.reload();
+    await expect(header).toContainText("4/0");
+    await expect(aside.getByText(cleanText)).toBeVisible();
+
+    // Ask AI accuracy: grounded bowler vs out-of-scope refusal
+    await aside.getByRole("button", { name: "Ask the Match AI" }).click();
+    const askInput = aside.getByLabel("Ask the match question");
+    await askInput.fill("who is bowling");
+    await aside.getByRole("button", { name: "Ask", exact: true }).click();
+    await expect(aside.getByText("Verified Match Data")).toBeVisible();
+    await expect(aside.getByText(/currently bowling|bowler|Starc|Hazlewood/i).last()).toBeVisible();
+
+    await askInput.fill("who is the king");
+    await aside.getByRole("button", { name: "Ask", exact: true }).click();
+    await expect(aside.getByText("Out of Scope")).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  } finally {
+    await simulateCommand(adminToken, { action: "resume" }).catch(() => undefined);
+  }
+});

@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type FormEvent } from "react";
+import { memo, useEffect, useRef, useState, type FormEvent } from "react";
 import type { AskResponse, ChatMessagePayload, PredictionBucket } from "@krikbuzz/shared";
 import {
   ArrowUpRight,
@@ -211,6 +211,12 @@ export function ChatTab({ onRequireAuth }: { onRequireAuth: () => void }) {
   const [modAlert, setModAlert] = useState<string | null>(null);
   const [cooldownSec, setCooldownSec] = useState(0);
   const [sending, setSending] = useState(false);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [chatMessages.length]);
 
   useEffect(() => {
     if (cooldownSec <= 0) return;
@@ -246,13 +252,24 @@ export function ChatTab({ onRequireAuth }: { onRequireAuth: () => void }) {
   }
 
   return (
-    <div className="flex flex-col rounded-2xl border border-border-hairline bg-bg-surface p-3.5">
-      <div className="flex items-center justify-between border-b border-border-hairline pb-2">
+    <div className="flex h-full min-h-[340px] flex-col rounded-2xl border border-border-hairline bg-bg-surface p-3.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border-hairline pb-2">
         <h3 className="text-sm font-bold text-text-primary">Moderated Fan Chat</h3>
-        <span className="font-mono text-[11px] text-text-muted tabular-nums">5 msgs / 10s</span>
+        <div className="flex items-center gap-2">
+          {!user && (
+            <button
+              type="button"
+              onClick={onRequireAuth}
+              className="rounded-full border border-accent-four/50 bg-accent-four/15 px-2.5 py-0.5 text-[11px] font-semibold text-accent-four transition hover:bg-accent-four/25"
+            >
+              Sign in
+            </button>
+          )}
+          <span className="font-mono text-[11px] text-text-muted tabular-nums">5 msgs / 10s</span>
+        </div>
       </div>
 
-      <div className="mt-2.5 max-h-72 min-h-40 space-y-2 overflow-y-auto pr-1">
+      <div ref={listRef} className="kb-scroll mt-2.5 max-h-72 min-h-40 flex-1 space-y-2 overflow-y-auto pr-1 lg:max-h-none">
         {chatMessages.length === 0 ? (
           <p className="py-8 text-center text-xs text-text-muted">Say hello to start the match thread.</p>
         ) : (
@@ -404,8 +421,8 @@ export function AskTab() {
   }
 
   return (
-    <div className="space-y-3 rounded-2xl border border-border-hairline bg-bg-surface p-3.5">
-      <div className="flex items-center justify-between gap-2">
+    <div className="flex h-full min-h-[340px] flex-col space-y-3 rounded-2xl border border-border-hairline bg-bg-surface p-3.5">
+      <div className="flex shrink-0 items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-bold text-text-primary">Ask the Match</h3>
           <p className="text-[11px] text-text-muted">Grounded strictly in live database facts</p>
@@ -455,7 +472,7 @@ export function AskTab() {
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
           disabled={!isOnline || loading}
-          placeholder="Ask about scorers, bowlers, overs..."
+          placeholder="Ask stats, bowler, score..."
           aria-label="Ask the match question"
           className="min-h-11 flex-1 rounded-xl border border-border-hairline bg-bg-canvas px-3 text-sm text-text-primary focus:border-accent-four focus:outline-none disabled:opacity-50"
         />
@@ -486,9 +503,9 @@ export function AskTab() {
         </button>
       </form>
 
-      {voiceError && <p className="text-xs text-accent-warn">{voiceError}</p>}
+      {voiceError && <p className="shrink-0 text-xs text-accent-warn">{voiceError}</p>}
 
-      <div className="space-y-2.5">
+      <div className="kb-scroll max-h-96 flex-1 space-y-2.5 overflow-y-auto pr-1 lg:max-h-none">
         {history.map((item, idx) => (
           <div key={idx} className="rounded-xl border border-border-hairline bg-bg-elevated p-3 text-xs">
             <div className="flex items-center justify-between gap-2">

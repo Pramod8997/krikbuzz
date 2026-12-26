@@ -364,6 +364,7 @@ export function LiveFeedTab({ onScrollStateChange }: { onScrollStateChange?: (sc
 
   const itemRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const [localScrolled, setLocalScrolled] = useState(false);
+  const [showAll, setShowAll] = useState(false);
 
   const registerRef = useRef((seq: number, el: HTMLDivElement | null) => {
     if (el) itemRefs.current.set(seq, el);
@@ -372,18 +373,23 @@ export function LiveFeedTab({ onScrollStateChange }: { onScrollStateChange?: (sc
 
   const clearHighlight = useRef(() => matchActions.clearHighlight()).current;
 
+  const filtered = selectedOver
+    ? balls.filter((b) => b.innings === selectedOver.innings && b.over === selectedOver.overNumber)
+    : balls;
+  const orderedBalls = [...filtered].reverse();
+  const forceShowAll =
+    showAll ||
+    selectedOver !== null ||
+    (highlightedSeq !== null && orderedBalls.slice(20).some((b) => b.seq === highlightedSeq));
+  const visibleBalls = forceShowAll ? orderedBalls : orderedBalls.slice(0, 20);
+
   useEffect(() => {
     if (highlightedSeq == null) return;
     const el = itemRefs.current.get(highlightedSeq);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [highlightedSeq]);
-
-  const filtered = selectedOver
-    ? balls.filter((b) => b.innings === selectedOver.innings && b.over === selectedOver.overNumber)
-    : balls;
-  const orderedBalls = [...filtered].reverse();
+  }, [highlightedSeq, forceShowAll]);
 
   return (
     <div
@@ -437,20 +443,31 @@ export function LiveFeedTab({ onScrollStateChange }: { onScrollStateChange?: (sc
         </article>
       ))}
 
-      {orderedBalls.length === 0 ? (
+      {visibleBalls.length === 0 ? (
         <div className="rounded-2xl border border-border-hairline bg-bg-surface p-6 text-center text-sm text-text-muted">
           Waiting for first delivery...
         </div>
       ) : (
-        orderedBalls.map((ball) => (
-          <BallRow
-            key={`${ball.matchEpoch}-${ball.seq}`}
-            ball={ball}
-            isHighlighted={highlightedSeq === ball.seq}
-            registerRef={registerRef}
-            onClearHighlight={clearHighlight}
-          />
-        ))
+        <>
+          {visibleBalls.map((ball) => (
+            <BallRow
+              key={`${ball.matchEpoch}-${ball.seq}`}
+              ball={ball}
+              isHighlighted={highlightedSeq === ball.seq}
+              registerRef={registerRef}
+              onClearHighlight={clearHighlight}
+            />
+          ))}
+          {!forceShowAll && orderedBalls.length > 20 && (
+            <button
+              type="button"
+              onClick={() => setShowAll(true)}
+              className="w-full rounded-xl border border-border-hairline bg-bg-surface py-2.5 text-xs font-semibold text-accent-four transition hover:bg-bg-elevated"
+            >
+              Show older deliveries ({orderedBalls.length - 20} more)
+            </button>
+          )}
+        </>
       )}
     </div>
   );

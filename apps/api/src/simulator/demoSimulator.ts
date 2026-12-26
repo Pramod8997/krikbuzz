@@ -17,6 +17,7 @@ import type { RedisBus } from "../redis.ts";
 import { enhanceBallCommentaryAsync, generateInningsSummaryAsync, rowToBallEvent } from "../ai/services.ts";
 import { sendWicketPushNotifications } from "../push.ts";
 import { getEnv } from "../config/env.ts";
+import { metrics } from "../metrics.ts";
 
 const SHOT_ZONES = ["cover", "mid-wicket", "long-on", "third man", "square leg", "point", "straight"];
 const FIELDERS = ["M. Marsh", "S. Smith", "G. Maxwell", "P. Cummins", "V. Kohli", "R. Jadeja", "H. Pandya"];
@@ -402,13 +403,21 @@ export async function resetMatchEpoch(db: Database, redis: RedisBus, matchId: st
     JSON.stringify({ type: "match_reset", matchId, newEpoch, reason: "loop_restarted" })
   );
 
-  // Retain only last 3 epochs (newEpoch, newEpoch-1, newEpoch-2)
-  const minKeepEpoch = newEpoch - 2;
+  // Retain only last 2 epochs for match play data, and cap chat_messages to latest 200 without wiping across loops
+  const minKeepEpoch = newEpoch - 1;
   if (minKeepEpoch > 1) {
-    for (const table of ["balls", "predictions", "chat_messages", "innings_summaries"] as const) {
+    for (const table of ["balls", "predictions", "innings_summaries"] as const) {
       await db.query(`DELETE FROM ${table} WHERE match_id = $1 AND match_epoch < $2`, [matchId, minKeepEpoch]);
     }
   }
+  await db.query(
+    `DELETE FROM chat_messages
+     WHERE match_id = $1
+       AND id NOT IN (
+         SELECT id FROM chat_messages WHERE match_id = $1 ORDER BY created_at DESC LIMIT 200
+       )`,
+    [matchId]
+  );
 
   return newEpoch;
 }
@@ -476,12 +485,16 @@ export class DemoSimulator {
       const isLeader = await this.redis.acquireSimLock("krikbuzz:lock:simulator:demo", this.instanceId, 6000);
       if (!isLeader) return;
 
-      const { rows } = await this.db.query<{ status: string; updated_at: string }>(
-        `SELECT status, updated_at FROM matches WHERE id = 'demo'`
+      const { rows } = await this.db.query<{ status: string; updated_at: string; last_seq: number }>(
+        `SELECT status, updated_at, last_seq FROM matches WHERE id = 'demo'`
       );
       if (rows.length === 0) return;
 
-      const { status, updated_at } = rows[0];
+      const { status, updated_at, last_seq } = rows[0];
+      // Sleep simulator when 0 viewers are connected (after seeding first 2 balls on empty match)
+      if (!metrics.isSimDemandActive() && Number(last_seq) >= 2) {
+        return;
+      }
       const ageMs = Date.now() - new Date(updated_at).getTime();
 
       if (status === "innings_break") {

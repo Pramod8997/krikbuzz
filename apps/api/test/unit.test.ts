@@ -2,6 +2,8 @@ import { describe, it } from "vitest";
 import assert from "node:assert/strict";
 import { hashPassword, sanitizeText, verifyPassword } from "../src/auth.ts";
 import {
+  buildMatchFactSheet,
+  deterministicAsk,
   deterministicModerationCheck,
   extractVerifiedNumbers,
   hasPromptLeakage,
@@ -22,11 +24,48 @@ describe("API unit checks", () => {
     assert.equal(await verifyPassword("wrong", h1), false);
   });
 
-  it("blocks leetspeak abuse and spam links while allowing cricket banter", () => {
+  it("blocks leetspeak and regional abuse while allowing cricket banter", () => {
     assert.equal(deterministicModerationCheck("What a killer yorker by Bumrah!").allowed, true);
     assert.equal(deterministicModerationCheck("Bumrah destroyed his stumps!").allowed, true);
     assert.equal(deterministicModerationCheck("stfu u id1ot").allowed, false);
+    assert.equal(deterministicModerationCheck("sule maqane").allowed, false);
     assert.equal(deterministicModerationCheck("join https://t.me/spam for free coins").allowed, false);
+  });
+
+  it("answers who is bowling accurately and refuses unrelated questions like who is the king", () => {
+    const facts = buildMatchFactSheet([
+      {
+        seq: 1,
+        matchId: "demo",
+        matchEpoch: 1,
+        innings: 1,
+        over: 1,
+        ballInOver: 1,
+        overDisplay: "0.1",
+        isLegal: true,
+        striker: "R. Sharma",
+        nonStriker: "Y. Jaiswal",
+        bowler: "M. Starc",
+        runsOffBat: 4,
+        extraRuns: 0,
+        extraType: "none",
+        totalRuns: 4,
+        isWicket: false,
+        wicketType: null,
+        dismissedBatter: null,
+        commentary: "FOUR!",
+        commentarySource: "fallback",
+        score: { runs: 4, wickets: 0, overs: "0.1", legalBalls: 1, runRate: 24, target: null, reqRunRate: null },
+        createdAt: "2026-12-26T00:00:00.000Z",
+      },
+    ]);
+    const bowlRes = deterministicAsk("who is bowling", facts);
+    assert.equal(bowlRes.refused, false);
+    assert.ok(bowlRes.answer.includes("M. Starc"));
+
+    const kingRes = deterministicAsk("who is the king", facts);
+    assert.equal(kingRes.refused, true);
+    assert.equal(kingRes.evidence.length, 0);
   });
 
   it("rejects hallucinated numbers in AI numeric post-verifier", () => {

@@ -232,6 +232,10 @@ export async function createRedisBus(): Promise<RedisBus> {
       },
       async hydrateChatCache(matchId, chronologicalJson) {
         const key = `krikbuzz:cache:chat:${matchId}`;
+        if (chronologicalJson.length === 0) {
+          chatLists.delete(key);
+          return;
+        }
         chatLists.set(key, [...chronologicalJson].slice(-50).reverse());
       },
       async getChatCache(matchId, limit) {
@@ -483,10 +487,13 @@ export async function createRedisBus(): Promise<RedisBus> {
       }
     },
     async hydrateChatCache(matchId, chronologicalJson) {
-      if (chronologicalJson.length === 0) return;
       const key = `krikbuzz:cache:chat:${matchId}`;
-      const newestFirst = [...chronologicalJson].slice(-50).reverse();
       try {
+        if (chronologicalJson.length === 0) {
+          await cmd.del(key);
+          return;
+        }
+        const newestFirst = [...chronologicalJson].slice(-50).reverse();
         const pipe = cmd.pipeline();
         pipe.del(key);
         pipe.rpush(key, ...newestFirst);

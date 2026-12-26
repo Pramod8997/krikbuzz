@@ -58,7 +58,7 @@ export function App() {
   const effectiveCenter = highlightedSeq !== null || selectedOver !== null ? "live" : desktopCenter;
 
   return (
-    <div className="min-h-screen bg-bg-canvas pb-24 text-text-primary lg:pb-8">
+    <div className="min-h-screen bg-bg-canvas pb-24 text-text-primary lg:flex lg:h-dvh lg:flex-col lg:overflow-hidden lg:pb-0">
       <div className="sr-only" aria-live="polite">
         {announcement}
       </div>
@@ -77,7 +77,7 @@ export function App() {
         }}
       />
 
-      <main className="mx-auto max-w-7xl px-3 pt-3 sm:px-5">
+      <main className="mx-auto w-full max-w-7xl px-3 pt-3 sm:px-5 lg:min-h-0 lg:flex-1 lg:overflow-hidden lg:pb-4">
         {/* Mobile & Tablet (< 1024px) */}
         <div className="space-y-3 lg:hidden">
           <TimelineStrip />
@@ -91,10 +91,10 @@ export function App() {
           </Suspense>
         </div>
 
-        {/* Desktop 3-Column Command Centre (>= 1024px / 1280px+) */}
-        <div className="hidden gap-4 lg:grid lg:grid-cols-[320px_minmax(0,1fr)_340px] xl:grid-cols-[340px_minmax(420px,1fr)_360px]">
+        {/* Desktop 3-Column Viewport-Locked Command Centre (>= 1024px) */}
+        <div className="hidden lg:grid lg:h-full lg:grid-cols-[320px_minmax(0,1fr)_350px] lg:gap-4 xl:grid-cols-[340px_minmax(420px,1fr)_370px]">
           {/* Left Column: Telemetry + Zero-Tab Predict + Leaderboard */}
-          <aside className="space-y-3" aria-label="Telemetry and prediction arena">
+          <aside className="kb-scroll space-y-3 lg:h-full lg:overflow-y-auto lg:pr-1" aria-label="Telemetry and prediction arena">
             <TimelineStrip />
             <QuickPredictStrip onRequireAuth={() => setAuthOpen(true)} />
             <Suspense fallback={<PanelFallback />}>
@@ -103,8 +103,8 @@ export function App() {
           </aside>
 
           {/* Center Column: Segmented Live Commentary / Scorecard */}
-          <section className="space-y-3" aria-label="Match commentary and scorecard">
-            <div className="grid grid-cols-2 gap-1 rounded-xl border border-border-hairline bg-bg-surface p-1">
+          <section className="lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-3" aria-label="Match commentary and scorecard">
+            <div className="grid shrink-0 grid-cols-2 gap-1 rounded-xl border border-border-hairline bg-bg-surface p-1">
               {(
                 [
                   { id: "live", label: "Live Commentary" },
@@ -129,18 +129,20 @@ export function App() {
               ))}
             </div>
 
-            {effectiveCenter === "live" ? (
-              <LiveFeedTab onScrollStateChange={setScrolledBack} />
-            ) : (
-              <Suspense fallback={<PanelFallback />}>
-                <ScorecardTab />
-              </Suspense>
-            )}
+            <div className="kb-scroll lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
+              {effectiveCenter === "live" ? (
+                <LiveFeedTab onScrollStateChange={setScrolledBack} />
+              ) : (
+                <Suspense fallback={<PanelFallback />}>
+                  <ScorecardTab />
+                </Suspense>
+              )}
+            </div>
           </section>
 
           {/* Right Column: Segmented Fan Chat / Ask the Match AI */}
-          <aside className="space-y-3" aria-label="Fan chat and Ask AI">
-            <div className="grid grid-cols-2 gap-1 rounded-xl border border-border-hairline bg-bg-surface p-1">
+          <aside className="lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-3" aria-label="Fan chat and Ask AI">
+            <div className="grid shrink-0 grid-cols-2 gap-1 rounded-xl border border-border-hairline bg-bg-surface p-1">
               {(
                 [
                   { id: "chat", label: "Fan Chat" },
@@ -162,13 +164,15 @@ export function App() {
               ))}
             </div>
 
-            <Suspense fallback={<PanelFallback />}>
-              {desktopRight === "chat" ? (
-                <ChatTab onRequireAuth={() => setAuthOpen(true)} />
-              ) : (
-                <AskTab />
-              )}
-            </Suspense>
+            <div className="lg:min-h-0 lg:flex-1">
+              <Suspense fallback={<PanelFallback />}>
+                {desktopRight === "chat" ? (
+                  <ChatTab onRequireAuth={() => setAuthOpen(true)} />
+                ) : (
+                  <AskTab />
+                )}
+              </Suspense>
+            </div>
           </aside>
         </div>
       </main>

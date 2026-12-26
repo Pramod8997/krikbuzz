@@ -102,6 +102,7 @@ export async function buildApp(opts?: { startSimulator?: boolean; env?: EnvConfi
   });
 
   await registerApiRoutes(app, db, redis, simulator, instanceId);
+  await redis.hydrateChatCache("demo", []);
   const wsHub = await registerWebSocketHub(app, db, redis);
   wsHubRef = wsHub;
 

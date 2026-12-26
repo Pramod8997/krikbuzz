@@ -104,7 +104,8 @@ function wsUrl(query: string): string {
 }
 
 const THEME_KEY = "krikbuzz_theme";
-const AUTH_KEY = "krikbuzz_auth";
+const AUTH_SESSION_KEY = "krikbuzz_auth";
+const AUTH_FAN_KEY = "krikbuzz_fan_auth";
 
 function readInitialTheme(): ThemeMode {
   try {
@@ -129,9 +130,12 @@ function applyTheme(theme: ThemeMode) {
 
 function loadSessionAuth(): { user: AuthUser | null; token: string | null } {
   try {
-    const raw = sessionStorage.getItem(AUTH_KEY);
-    if (!raw) return { user: null, token: null };
-    return JSON.parse(raw) as { user: AuthUser; token: string };
+    const sessRaw = sessionStorage.getItem(AUTH_SESSION_KEY);
+    if (sessRaw) return JSON.parse(sessRaw) as { user: AuthUser; token: string };
+    // Keep fan session across refreshes/tabs; admins stay strictly in sessionStorage
+    const fanRaw = localStorage.getItem(AUTH_FAN_KEY);
+    if (fanRaw) return JSON.parse(fanRaw) as { user: AuthUser; token: string };
+    return { user: null, token: null };
   } catch {
     return { user: null, token: null };
   }
@@ -424,7 +428,9 @@ function connectWs() {
           }, 3500);
         }
       }
-      if (state.token) void refreshMyPredictions();
+      if (state.token && state.myPredictions.some((p) => !p.scoredAt)) {
+        void refreshMyPredictions();
+      }
       persistOffline();
       return;
     }
@@ -552,6 +558,19 @@ export async function initMatchStore(): Promise<void> {
     if (priv) emit({ myPredictions: priv.predictions });
   }
 
+  if (state.token && navigator.onLine) {
+    const bootToken = state.token;
+    void fetch(apiUrl("/api/auth/me"), {
+      headers: { authorization: `Bearer ${bootToken}` },
+    })
+      .then((res) => {
+        if (res.status === 401 && state.token === bootToken) {
+          matchActions.clearAuthLocal();
+        }
+      })
+      .catch(() => undefined);
+  }
+
   window.addEventListener("online", () => {
     emit({
       isOnline: true,
@@ -623,6 +642,10 @@ export async function refreshMyPredictions() {
     const res = await fetch(apiUrl("/api/matches/demo/predictions/me"), {
       headers: { authorization: `Bearer ${state.token}` },
     });
+    if (res.status === 401) {
+      matchActions.clearAuthLocal();
+      return;
+    }
     if (res.ok) {
       const data = (await res.json()) as { predictions: UserPrediction[] };
       const postPoints = data.predictions.reduce((sum, p) => sum + (p.pointsAwarded ?? 0), 0);
@@ -672,12 +695,28 @@ export const matchActions = {
   },
   setAuth(user: AuthUser, token: string) {
     try {
-      sessionStorage.setItem(AUTH_KEY, JSON.stringify({ user, token }));
+      const serialized = JSON.stringify({ user, token });
+      sessionStorage.setItem(AUTH_SESSION_KEY, serialized);
+      if (user.role === "fan") {
+        localStorage.setItem(AUTH_FAN_KEY, serialized);
+      } else {
+        localStorage.removeItem(AUTH_FAN_KEY);
+      }
     } catch {
       // ignore
     }
     emit({ user, token });
     void refreshMyPredictions();
+  },
+  clearAuthLocal() {
+    try {
+      sessionStorage.removeItem(AUTH_SESSION_KEY);
+      localStorage.removeItem(AUTH_FAN_KEY);
+    } catch {
+      // ignore
+    }
+    void clearPrivateState();
+    emit({ user: null, token: null, myPredictions: [], overResultToast: null });
   },
   logout() {
     const token = state.token;
@@ -688,13 +727,7 @@ export const matchActions = {
         keepalive: true,
       }).catch(() => undefined);
     }
-    try {
-      sessionStorage.removeItem(AUTH_KEY);
-    } catch {
-      // ignore
-    }
-    void clearPrivateState();
-    emit({ user: null, token: null, myPredictions: [], overResultToast: null });
+    matchActions.clearAuthLocal();
   },
   async submitPrediction(innings: number, over: number, bucket: PredictionBucket) {
     const optimisticId = `pending-${innings}-${over}`;

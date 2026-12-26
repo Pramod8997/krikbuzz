@@ -194,6 +194,11 @@ export async function registerApiRoutes(
     return reply.code(200).send({ ok: true });
   });
 
+  app.get("/api/auth/me", { preHandler: requireAuth }, async (req) => {
+    const user = req.user as JwtUser;
+    return { user: { id: user.id, email: user.email, name: user.name, role: user.role } };
+  });
+
   // 3. Matches & Balls
   app.get("/api/matches", async (_req, reply) => {
     metrics.touchRestPoll();

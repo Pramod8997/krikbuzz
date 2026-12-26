@@ -34,12 +34,13 @@ const RawEnvSchema = z
     REQUIRE_AUTH_FOR_ASK: optStr(),
     DEMO_INVITE_CODE: optStr(),
     LLM_MODE: z.preprocess(emptyToUndefined, z.enum(["full", "ask_only", "deterministic_only"]).default("full")),
+    AI_COMMENTARY_MODE: z.preprocess(emptyToUndefined, z.enum(["off", "events_only", "all"]).default("events_only")),
     GEMINI_API_KEY: optStr(),
     GEMINI_FAST_MODEL: z.preprocess(emptyToUndefined, z.string().default("gemini-3.5-flash-lite")),
-    GEMINI_QA_MODEL: z.preprocess(emptyToUndefined, z.string().default("gemini-helium")),
+    GEMINI_QA_MODEL: z.preprocess(emptyToUndefined, z.string().default("gemini-3.5-flash-lite")),
     MAX_AI_CALLS_PER_HOUR: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(1500)),
     MAX_AI_TOKENS_PER_DAY: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(2_000_000)),
-    SIMULATOR_INTERVAL_MS: z.preprocess(emptyToUndefined, z.coerce.number().int().min(300).max(60000).default(2500)),
+    SIMULATOR_INTERVAL_MS: z.preprocess(emptyToUndefined, z.coerce.number().int().min(300).max(60000).default(3000)),
     MAX_WS_PER_IP: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().optional()),
     MAX_WS_GLOBAL: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(500)),
     MAX_TOTAL_USERS: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(500)),
@@ -86,6 +87,7 @@ export interface EnvConfig {
   REQUIRE_AUTH_FOR_ASK: boolean;
   DEMO_INVITE_CODE?: string;
   LLM_MODE: "full" | "ask_only" | "deterministic_only";
+  AI_COMMENTARY_MODE: "off" | "events_only" | "all";
   GEMINI_API_KEY?: string;
   GEMINI_FAST_MODEL: string;
   GEMINI_QA_MODEL: string;
