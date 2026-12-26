@@ -54,6 +54,10 @@ export function formatOvers(legalBalls: number): string {
   return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
 }
 
+export function formatOverDisplay(overNumber: number, ballInOver: number): string {
+  return ballInOver === 6 ? `${overNumber}.0` : `${overNumber - 1}.${ballInOver}`;
+}
+
 export function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }

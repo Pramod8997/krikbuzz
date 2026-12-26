@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { DEFAULT_DEMO_CONFIG, reduceMatchState } from "@krikbuzz/shared";
 import { hashPassword } from "./auth.ts";
+import { getEnv } from "./config/env.ts";
 
 export interface QueryResult<T = Record<string, unknown>> {
   rows: T[];
@@ -18,13 +19,15 @@ export interface Queryable {
 export interface Database extends Queryable {
   withTx<T>(fn: (tx: Queryable) => Promise<T>): Promise<T>;
   ping(): Promise<boolean>;
+  getPoolStats(): { active: number; waiting: number };
   close(): Promise<void>;
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export async function createDatabase(): Promise<Database> {
-  const useEmbedded = process.env.USE_EMBEDDED_DB === "1";
+  const env = getEnv();
+  const useEmbedded = env.USE_EMBEDDED_DB === "1";
 
   if (useEmbedded) {
     // shortcut: in-process PGlite for zero-Docker local tests; unset USE_EMBEDDED_DB and set DATABASE_URL in production
@@ -59,16 +62,28 @@ export async function createDatabase(): Promise<Database> {
         await pglite.query("SELECT 1");
         return true;
       },
+      getPoolStats() {
+        return { active: 0, waiting: 0 };
+      },
       async close() {
         await pglite.close();
       },
     };
-    await migrateAndSeed(db);
+    await migrateAndSeed(db, env.ADMIN_SEED_PASSWORD);
     return db;
   }
 
-  const connectionString = process.env.DATABASE_URL ?? "postgres://krikbuzz:krikbuzz@localhost:5432/krikbuzz";
-  const pool = new pg.Pool({ connectionString, max: 20 });
+  const pool = new pg.Pool({
+    connectionString: env.DATABASE_URL,
+    max: 15,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 3_000,
+  });
+
+  pool.on("connect", (client) => {
+    client.query("SET statement_timeout = '5000ms'; SET lock_timeout = '2000ms';").catch(() => {});
+  });
+  pool.on("error", () => {});
 
   const db: Database = {
     async query<T>(sql: string, params?: unknown[]) {
@@ -98,16 +113,22 @@ export async function createDatabase(): Promise<Database> {
       await pool.query("SELECT 1");
       return true;
     },
+    getPoolStats() {
+      return {
+        active: Math.max(0, pool.totalCount - pool.idleCount),
+        waiting: pool.waitingCount,
+      };
+    },
     async close() {
       await pool.end();
     },
   };
 
-  await migrateAndSeed(db);
+  await migrateAndSeed(db, env.ADMIN_SEED_PASSWORD);
   return db;
 }
 
-async function migrateAndSeed(db: Database): Promise<void> {
+async function migrateAndSeed(db: Database, adminPassword: string): Promise<void> {
   const migrationSql = await readFile(join(__dirname, "../drizzle/0001_init.sql"), "utf8");
 
   await db.withTx(async (tx) => {
@@ -118,7 +139,6 @@ async function migrateAndSeed(db: Database): Promise<void> {
       await tx.query(migrationSql);
     }
 
-    const adminPassword = process.env.ADMIN_SEED_PASSWORD ?? "Admin@1234";
     const adminHash = await hashPassword(adminPassword);
     const fanHash = await hashPassword("Fan@1234");
 

@@ -1,8 +1,10 @@
 # Dependencies
 node_modules/
+.pnpm-store/
 
 # Build outputs
 dist/
+dev-dist/
 *.tsbuildinfo
 
 # Environment secrets
@@ -10,7 +12,13 @@ dist/
 .env.*
 !.env.example
 
-# Test & debug artifacts
+# Deploy & tool caches
+.vercel/
+.wrangler/
+
+# Test, coverage & debug artifacts
+coverage/
+reports/
 playwright-report/
 test-results/
 *.log

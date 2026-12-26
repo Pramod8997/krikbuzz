@@ -3,13 +3,19 @@
   "version": "1.0.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./cricket": "./src/cricket/reducer.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./cricket": {
+      "types": "./dist/cricket/reducer.d.ts",
+      "default": "./dist/cricket/reducer.js"
+    }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "node --test src/cricket/reducer.test.ts"
+    "test": "vitest run src/cricket/reducer.test.ts"
   },
   "dependencies": {
     "zod": "^3.24.2"

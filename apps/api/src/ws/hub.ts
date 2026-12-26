@@ -1,33 +1,78 @@
 import type { FastifyInstance } from "fastify";
-import { DEFAULT_DEMO_CONFIG, reduceMatchState, type BallEvent } from "@krikbuzz/shared";
+import { DEFAULT_DEMO_CONFIG, reduceMatchState, type BallEvent, type MatchScorecard } from "@krikbuzz/shared";
+import type { Database } from "../db.ts";
+import { singleFlight, type RedisBus } from "../redis.ts";
+import { getLeaderboard } from "../simulator/demoSimulator.ts";
+import { rowToBallEvent } from "../ai/services.ts";
+import { getEnv } from "../config/env.ts";
+import { metrics } from "../metrics.ts";
 
-interface WsLike {
+export interface WsLike {
   readyState: number;
   bufferedAmount: number;
-  send(data: string): void;
+  send(data: string | Buffer, options?: { binary?: boolean }): void;
   close(code?: number, reason?: string): void;
   terminate(): void;
   ping(): void;
-  on(event: string, listener: () => void): void;
+  on(event: string, listener: (...args: any[]) => void): void;
+  _socket?: { setNoDelay?: (noDelay?: boolean) => void };
 }
-import type { Database } from "../db.ts";
-import type { RedisBus } from "../redis.ts";
-import { getLeaderboard } from "../simulator/demoSimulator.ts";
-import { rowToBallEvent } from "../ai/services.ts";
 
 interface ClientSlot {
   socket: WsLike;
   state: "REPLAYING" | "LIVE";
-  pendingLiveQueue: Array<{ raw: string; seq?: number; type?: string }>;
+  pendingLiveQueue: Array<{ buf: Buffer; seq?: number; type?: string }>;
   lastSentSeq: number;
   alive: boolean;
 }
 
+const MATCH_ID_RE = /^[a-z0-9_-]{1,32}$/;
 const MAX_BUFFERED_BYTES = 1_048_576; // 1 MB slow-consumer threshold
+const MAX_PENDING_LIVE_QUEUE = 200;
+const MAX_INBOUND_FRAME_BYTES = 256;
+const MAX_INBOUND_FRAMES_PER_10S = 5;
 
-export async function registerWebSocketHub(app: FastifyInstance, db: Database, redis: RedisBus): Promise<void> {
+export interface WsHubHandle {
+  closeAll(code?: number, reason?: string): void;
+}
+
+export async function registerWebSocketHub(
+  app: FastifyInstance,
+  db: Database,
+  redis: RedisBus
+): Promise<WsHubHandle> {
   const matchRooms = new Map<string, Set<ClientSlot>>();
   const roomUnsubs = new Map<string, () => Promise<void>>();
+  const wsCountByIp = new Map<string, number>();
+  const knownMatches = new Map<string, number>();
+  let globalWsCount = 0;
+
+  async function matchExists(matchId: string): Promise<boolean> {
+    const now = Date.now();
+    const cachedUntil = knownMatches.get(matchId);
+    if (cachedUntil && cachedUntil > now) return true;
+    const res = await db.query(`SELECT 1 FROM matches WHERE id = $1 LIMIT 1`, [matchId]);
+    if (res.rows.length > 0) {
+      knownMatches.set(matchId, now + 10_000);
+      return true;
+    }
+    return false;
+  }
+
+  function isOriginAllowed(origin: string | undefined, hostHeader: string | undefined): boolean {
+    if (!origin) return true; // Non-browser Node/evaluator WS clients omit Origin
+    const env = getEnv();
+    const allowlist = env.ALLOWED_ORIGINS.length > 0 ? env.ALLOWED_ORIGINS : env.CORS_ORIGIN;
+    if (allowlist.length > 0) {
+      return allowlist.includes(origin);
+    }
+    if (env.NODE_ENV !== "production") return true;
+    try {
+      return Boolean(hostHeader && new URL(origin).host === hostHeader);
+    } catch {
+      return false;
+    }
+  }
 
   async function ensureSubscribed(matchId: string): Promise<void> {
     if (roomUnsubs.has(matchId)) return;
@@ -35,12 +80,15 @@ export async function registerWebSocketHub(app: FastifyInstance, db: Database, r
       const room = matchRooms.get(matchId);
       if (!room || room.size === 0) return;
 
-      let parsed: { type?: string; seq?: number } | null = null;
+      let parsed: { type?: string; seq?: number; createdAt?: string } | null = null;
       try {
-        parsed = JSON.parse(payload) as { type?: string; seq?: number };
+        parsed = JSON.parse(payload) as { type?: string; seq?: number; createdAt?: string };
       } catch {
         return;
       }
+
+      // Pre-serialize once per instance per event
+      const buf = Buffer.from(payload, "utf8");
 
       for (const slot of room) {
         if (slot.socket.readyState !== 1) continue;
@@ -49,7 +97,11 @@ export async function registerWebSocketHub(app: FastifyInstance, db: Database, r
           continue;
         }
         if (slot.state === "REPLAYING") {
-          slot.pendingLiveQueue.push({ raw: payload, seq: parsed.seq, type: parsed.type });
+          if (slot.pendingLiveQueue.length >= MAX_PENDING_LIVE_QUEUE) {
+            slot.socket.close(4013, "Replay overflow");
+            continue;
+          }
+          slot.pendingLiveQueue.push({ buf, seq: parsed.seq, type: parsed.type });
           continue;
         }
         if (parsed.type === "ball" && typeof parsed.seq === "number") {
@@ -58,7 +110,14 @@ export async function registerWebSocketHub(app: FastifyInstance, db: Database, r
         } else if (parsed.type === "match_reset") {
           slot.lastSentSeq = 0;
         }
-        slot.socket.send(payload);
+        slot.socket.send(buf, { binary: false });
+      }
+
+      if (parsed.type === "ball" && parsed.createdAt) {
+        const createdMs = Date.parse(parsed.createdAt);
+        if (!Number.isNaN(createdMs)) {
+          metrics.observeFanoutLatency(Math.max(0, Date.now() - createdMs));
+        }
       }
     });
     roomUnsubs.set(matchId, unsub);
@@ -66,11 +125,12 @@ export async function registerWebSocketHub(app: FastifyInstance, db: Database, r
 
   // Heartbeat every 20s to prune dead sockets
   const heartbeat = setInterval(() => {
-    for (const room of matchRooms.values()) {
+    for (const [matchId, room] of matchRooms) {
       for (const slot of room) {
         if (!slot.alive) {
           slot.socket.terminate();
           room.delete(slot);
+          metrics.setActiveWs(matchId, room.size);
           continue;
         }
         slot.alive = false;
@@ -80,138 +140,301 @@ export async function registerWebSocketHub(app: FastifyInstance, db: Database, r
   }, 20_000);
   heartbeat.unref?.();
 
+  function closeAll(code = 1001, reason = "Server Restarting"): void {
+    for (const room of matchRooms.values()) {
+      for (const slot of room) {
+        if (slot.socket.readyState === 1) {
+          slot.socket.close(code, reason);
+        }
+      }
+    }
+  }
+
   app.addHook("onClose", async () => {
     clearInterval(heartbeat);
+    closeAll(1001, "Server Restarting");
     for (const unsub of roomUnsubs.values()) await unsub();
     roomUnsubs.clear();
   });
 
-  app.get("/ws", { websocket: true }, async (socket, req) => {
-    const query = req.query as { matchId?: string; since?: string; epoch?: string };
-    const matchId = (query.matchId ?? "demo").trim() || "demo";
-    const rawSince = Number(query.since ?? "0");
-    let since = Number.isInteger(rawSince) && rawSince >= 0 ? rawSince : 0;
-    const requestedEpoch = query.epoch !== undefined ? Number(query.epoch) : undefined;
+  app.get(
+    "/ws",
+    {
+      websocket: true,
+      preHandler: async (req, reply) => {
+        const env = getEnv();
+        const query = req.query as { matchId?: string };
+        const matchId = query.matchId === undefined ? "demo" : query.matchId.trim();
 
-    const slot: ClientSlot = {
-      socket,
-      state: "REPLAYING",
-      pendingLiveQueue: [],
-      lastSentSeq: since,
-      alive: true,
-    };
+        if (!MATCH_ID_RE.test(matchId) || !(await matchExists(matchId))) {
+          return reply.code(404).send({ error: "MATCH_NOT_FOUND", message: "Match not found" });
+        }
 
-    socket.on("pong", () => {
-      slot.alive = true;
-    });
+        if (!isOriginAllowed(req.headers.origin, req.headers.host)) {
+          return reply.code(403).send({ error: "FORBIDDEN_ORIGIN", message: "Origin not allowed" });
+        }
 
-    // Phase 1: Register in REPLAYING state & subscribe to Redis BEFORE reading Postgres
-    let room = matchRooms.get(matchId);
-    if (!room) {
-      room = new Set();
-      matchRooms.set(matchId, room);
-    }
-    room.add(slot);
-    await ensureSubscribed(matchId);
+        if (globalWsCount >= env.MAX_WS_GLOBAL) {
+          return reply.code(503).send({ error: "WS_CAPACITY_REACHED", message: "WebSocket capacity reached" });
+        }
 
-    socket.on("close", () => {
-      room?.delete(slot);
-    });
+        const ipCount = wsCountByIp.get(req.ip) ?? 0;
+        if (ipCount >= env.MAX_WS_PER_IP) {
+          return reply.code(503).send({ error: "WS_IP_LIMIT_REACHED", message: "Too many connections from this IP" });
+        }
+      },
+    },
+    async (rawSocket, req) => {
+      const socket = rawSocket as unknown as WsLike;
+      const env = getEnv();
+      const ip = req.ip;
+      const ipCount = wsCountByIp.get(ip) ?? 0;
 
-    try {
-      // Phase 2: Replay from Postgres
-      const matchRes = await db.query<{ match_epoch: number; last_seq: number }>(
-        `SELECT match_epoch, last_seq FROM matches WHERE id = $1`,
-        [matchId]
-      );
-      if (matchRes.rows.length === 0) {
-        socket.close(4004, "Match not found");
+      if (globalWsCount >= env.MAX_WS_GLOBAL || ipCount >= env.MAX_WS_PER_IP) {
+        socket.close(1013, "Capacity reached");
         return;
       }
 
-      const currentEpoch = Number(matchRes.rows[0].match_epoch);
-      const currentLastSeq = Number(matchRes.rows[0].last_seq);
+      socket._socket?.setNoDelay?.(true);
 
-      if (
-        (requestedEpoch !== undefined && Number.isInteger(requestedEpoch) && requestedEpoch !== currentEpoch) ||
-        since > currentLastSeq
-      ) {
-        since = 0;
-        slot.lastSentSeq = 0;
+      const query = req.query as { matchId?: string; since?: string; epoch?: string };
+      const matchId = (query.matchId ?? "demo").trim() || "demo";
+      const rawSince = Number(query.since ?? "0");
+      let since = Number.isInteger(rawSince) && rawSince >= 0 ? rawSince : 0;
+      const requestedEpoch = query.epoch !== undefined ? Number(query.epoch) : undefined;
+
+      const slot: ClientSlot = {
+        socket,
+        state: "REPLAYING",
+        pendingLiveQueue: [],
+        lastSentSeq: since,
+        alive: true,
+      };
+
+      globalWsCount += 1;
+      wsCountByIp.set(ip, ipCount + 1);
+
+      let room = matchRooms.get(matchId);
+      if (!room) {
+        room = new Set();
+        matchRooms.set(matchId, room);
+      }
+      room.add(slot);
+      metrics.setActiveWs(matchId, room.size);
+
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        room?.delete(slot);
+        metrics.setActiveWs(matchId, room?.size ?? 0);
+        globalWsCount = Math.max(0, globalWsCount - 1);
+        const curIp = (wsCountByIp.get(ip) ?? 1) - 1;
+        if (curIp <= 0) wsCountByIp.delete(ip);
+        else wsCountByIp.set(ip, curIp);
+      };
+
+      socket.on("close", release);
+      socket.on("error", release);
+      socket.on("pong", () => {
+        slot.alive = true;
+      });
+
+      const inboundTimestamps: number[] = [];
+      socket.on("message", (raw: unknown) => {
+        const bytes = Buffer.isBuffer(raw)
+          ? raw.byteLength
+          : ArrayBuffer.isView(raw)
+            ? raw.byteLength
+            : Buffer.byteLength(String(raw));
+        if (bytes > MAX_INBOUND_FRAME_BYTES) {
+          socket.close(1008, "Frame too large");
+          return;
+        }
+        const now = Date.now();
+        while (inboundTimestamps.length > 0 && inboundTimestamps[0] <= now - 10_000) {
+          inboundTimestamps.shift();
+        }
+        if (inboundTimestamps.length >= MAX_INBOUND_FRAMES_PER_10S) {
+          socket.close(1008, "Rate limit exceeded");
+          return;
+        }
+        inboundTimestamps.push(now);
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw));
+        } catch {
+          socket.close(1008, "Invalid JSON");
+          return;
+        }
+        const frame = parsed as { type?: unknown; ts?: unknown };
+        if (!frame || typeof frame !== "object" || frame.type !== "ping" || (frame.ts !== undefined && typeof frame.ts !== "number")) {
+          socket.close(1008, "Unsupported frame");
+          return;
+        }
+        if (socket.readyState === 1) {
+          socket.send(JSON.stringify({ type: "pong", ts: typeof frame.ts === "number" ? frame.ts : now }));
+        }
+      });
+
+      await ensureSubscribed(matchId);
+
+      try {
+        const matchRes = await db.query<{ match_epoch: number; last_seq: number; state_json: MatchScorecard }>(
+          `SELECT match_epoch, last_seq, state_json FROM matches WHERE id = $1`,
+          [matchId]
+        );
+        if (matchRes.rows.length === 0) {
+          socket.close(4004, "Match not found");
+          return;
+        }
+
+        const currentEpoch = Number(matchRes.rows[0].match_epoch);
+        const currentLastSeq = Number(matchRes.rows[0].last_seq);
+        let scorecard = matchRes.rows[0].state_json;
+
+        if (
+          (requestedEpoch !== undefined && Number.isInteger(requestedEpoch) && requestedEpoch !== currentEpoch) ||
+          since > currentLastSeq
+        ) {
+          since = 0;
+          slot.lastSentSeq = 0;
+          if (socket.readyState === 1) {
+            socket.send(
+              JSON.stringify({ type: "match_reset", matchId, newEpoch: currentEpoch, reason: "epoch_mismatch" })
+            );
+          }
+        }
+
+        let allBalls: BallEvent[] | null = null;
+        let toReplay = await redis.getBallsFromRingBuffer(matchId, currentEpoch, since, currentLastSeq);
+        if (toReplay !== null) {
+          metrics.incWsReplay("redis");
+        } else {
+          allBalls = await singleFlight(`balls:${matchId}:${currentEpoch}`, async () => {
+            const ballRows = await db.query<Record<string, unknown>>(
+              `SELECT * FROM balls WHERE match_id = $1 AND match_epoch = $2 ORDER BY seq ASC`,
+              [matchId, currentEpoch]
+            );
+            const mapped = ballRows.rows.map(rowToBallEvent);
+            if (mapped.length > 0) {
+              await redis.hydrateBallRingBuffer(matchId, currentEpoch, mapped);
+            }
+            return mapped;
+          });
+          metrics.incWsReplay("postgres");
+          toReplay = allBalls.filter((b) => b.seq > since);
+        }
+
+        if (!scorecard?.innings1) {
+          scorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, allBalls ?? toReplay);
+        }
+
+        if (socket.readyState !== 1) return;
+        socket.send(
+          JSON.stringify({
+            type: "replay_start",
+            matchId,
+            matchEpoch: currentEpoch,
+            fromSeq: since,
+            count: toReplay.length,
+          })
+        );
+
+        for (const ball of toReplay) {
+          if (socket.readyState !== 1) return;
+          socket.send(JSON.stringify({ type: "ball", ...ball }));
+          slot.lastSentSeq = ball.seq;
+        }
+
+        if (since > 0 && socket.readyState === 1) {
+          let sinceBall =
+            (await redis.getBallFromRingBuffer(matchId, currentEpoch, since)) ??
+            allBalls?.find((b) => b.seq === since) ??
+            null;
+          if (!sinceBall) {
+            const singleRes = await db.query<Record<string, unknown>>(
+              `SELECT * FROM balls WHERE match_id = $1 AND match_epoch = $2 AND seq = $3 LIMIT 1`,
+              [matchId, currentEpoch, since]
+            );
+            if (singleRes.rows.length > 0) {
+              sinceBall = rowToBallEvent(singleRes.rows[0]);
+            }
+          }
+          if (sinceBall && sinceBall.commentarySource === "ai") {
+            socket.send(
+              JSON.stringify({
+                type: "commentary_update",
+                seq: sinceBall.seq,
+                commentary: sinceBall.commentary,
+                commentarySource: "ai",
+              })
+            );
+          }
+        }
+
+        const summaryRows = await db.query<{ innings: number; headline: string; highlights: string[] }>(
+          `SELECT innings, headline, highlights FROM innings_summaries WHERE match_id = $1 AND match_epoch = $2 ORDER BY innings ASC`,
+          [matchId, currentEpoch]
+        );
         if (socket.readyState === 1) {
           socket.send(
-            JSON.stringify({ type: "match_reset", matchId, newEpoch: currentEpoch, reason: "epoch_mismatch" })
+            JSON.stringify({
+              type: "scorecard_sync",
+              matchEpoch: currentEpoch,
+              scorecard,
+              inningsSummaries: summaryRows.rows.map((r) => ({
+                innings: Number(r.innings) as 1 | 2,
+                headline: r.headline,
+                highlights: r.highlights,
+              })),
+              activePredictionWindow: scorecard.activePredictionWindow ?? null,
+            })
           );
         }
-      }
 
-      const ballRows = await db.query<Record<string, unknown>>(
-        `SELECT * FROM balls WHERE match_id = $1 AND match_epoch = $2 ORDER BY seq ASC`,
-        [matchId, currentEpoch]
-      );
-      const allBalls: BallEvent[] = ballRows.rows.map(rowToBallEvent);
-      const toReplay = allBalls.filter((b) => b.seq > since);
-
-      if (socket.readyState !== 1) return;
-      socket.send(JSON.stringify({ type: "replay_start", fromSeq: since, count: toReplay.length, epoch: currentEpoch }));
-
-      for (const ball of toReplay) {
-        if (socket.readyState !== 1) return;
-        socket.send(JSON.stringify({ type: "ball", ...ball }));
-        slot.lastSentSeq = ball.seq;
-      }
-
-      const scorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, allBalls);
-      const summaryRows = await db.query<{ innings: number; headline: string; highlights: string[] }>(
-        `SELECT innings, headline, highlights FROM innings_summaries WHERE match_id = $1 AND match_epoch = $2 ORDER BY innings ASC`,
-        [matchId, currentEpoch]
-      );
-      if (socket.readyState === 1) {
-        socket.send(
-          JSON.stringify({
-            type: "scorecard_sync",
-            matchEpoch: currentEpoch,
-            scorecard,
-            inningsSummaries: summaryRows.rows.map((r) => ({
-              innings: Number(r.innings) as 1 | 2,
-              headline: r.headline,
-              highlights: r.highlights,
-            })),
-          })
-        );
-      }
-
-      const { leaderboard } = await getLeaderboard(db, matchId, currentEpoch);
-      if (socket.readyState === 1 && leaderboard.length > 0) {
-        socket.send(
-          JSON.stringify({
-            type: "leaderboard_update",
-            overScored: 0,
-            actualRuns: 0,
-            actualBucket: "0-5",
-            leaderboard,
-          })
-        );
-      }
-
-      // Phase 3: Drain & flip atomically to LIVE
-      slot.pendingLiveQueue.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-      for (const queued of slot.pendingLiveQueue) {
-        if (socket.readyState !== 1) return;
-        if (queued.type === "ball" && typeof queued.seq === "number") {
-          if (queued.seq <= slot.lastSentSeq) continue;
-          slot.lastSentSeq = queued.seq;
+        const { leaderboard } = await getLeaderboard(db, matchId, currentEpoch);
+        if (socket.readyState === 1 && leaderboard.length > 0) {
+          socket.send(
+            JSON.stringify({
+              type: "leaderboard_update",
+              overScored: 0,
+              actualRuns: 0,
+              actualBucket: "0-5",
+              leaderboard,
+            })
+          );
         }
-        socket.send(queued.raw);
-      }
-      slot.pendingLiveQueue = [];
-      slot.state = "LIVE";
 
-      if (socket.readyState === 1) {
-        socket.send(JSON.stringify({ type: "replay_complete", lastSeq: slot.lastSentSeq, replayedCount: toReplay.length }));
+        // Phase 3: Drain & flip atomically to LIVE
+        slot.pendingLiveQueue.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+        for (const queued of slot.pendingLiveQueue) {
+          if (socket.readyState !== 1) return;
+          if (queued.type === "ball" && typeof queued.seq === "number") {
+            if (queued.seq <= slot.lastSentSeq) continue;
+            slot.lastSentSeq = queued.seq;
+          }
+          socket.send(queued.buf, { binary: false });
+        }
+        slot.pendingLiveQueue = [];
+        slot.state = "LIVE";
+
+        if (socket.readyState === 1) {
+          socket.send(
+            JSON.stringify({
+              type: "replay_complete",
+              matchEpoch: currentEpoch,
+              lastSeq: slot.lastSentSeq,
+              replayedCount: toReplay.length,
+            })
+          );
+        }
+      } catch {
+        if (socket.readyState === 1) socket.close(1011, "Replay failed");
       }
-    } catch {
-      if (socket.readyState === 1) socket.close(1011, "Replay failed");
     }
-  });
+  );
+
+  return { closeAll };
 }

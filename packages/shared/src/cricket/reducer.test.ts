@@ -1,7 +1,8 @@
-import { describe, it } from "node:test";
+import { describe, it } from "vitest";
 import assert from "node:assert/strict";
 import {
   DEFAULT_DEMO_CONFIG,
+  formatOverDisplay,
   formatOvers,
   getBucket,
   reduceMatchState,
@@ -41,11 +42,15 @@ function makeBall(overrides: Partial<BallEvent> & { seq: number }): BallEvent {
 }
 
 describe("Cricket reducer & scoring laws", () => {
-  it("formats overs without floating point math", () => {
+  it("formats overs without floating point math and matches Over 1 truth table", () => {
     assert.equal(formatOvers(0), "0.0");
     assert.equal(formatOvers(5), "0.5");
     assert.equal(formatOvers(6), "1.0");
     assert.equal(formatOvers(100), "16.4");
+    assert.equal(formatOverDisplay(1, 0), "0.0");
+    assert.equal(formatOverDisplay(1, 1), "0.1");
+    assert.equal(formatOverDisplay(1, 5), "0.5");
+    assert.equal(formatOverDisplay(1, 6), "1.0");
   });
 
   it("passes golden scoring test: wide, no-ball+4, dot, single, 2 byes, bowled wicket, six, dot = 15/1 in 1.0", () => {

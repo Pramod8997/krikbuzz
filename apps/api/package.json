@@ -3,20 +3,23 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "node --watch src/index.ts",
-    "start": "node src/index.ts",
+    "dev": "node --watch --experimental-strip-types src/server.ts",
+    "start": "node dist/server.js",
+    "db:migrate": "node dist/migrate.js",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test:unit": "node --test test/unit.test.ts",
-    "test:contract": "node --test test/contract.test.ts"
+    "test:unit": "vitest run test/unit.test.ts",
+    "test:contract": "vitest run test/contract.test.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.0",
+    "@fastify/helmet": "^13.2.1",
     "@fastify/jwt": "^9.0.4",
+    "@fastify/rate-limit": "^11.3.1",
     "@fastify/websocket": "^11.0.1",
     "@google/genai": "^0.14.1",
     "@krikbuzz/shared": "workspace:*",
-    "fastify": "^5.2.1",
+    "fastify": ">=5.12.10",
     "ioredis": "^5.5.0",
     "pg": "^8.14.1",
     "web-push": "^3.6.7",

@@ -1,21 +1,31 @@
-import type { FastifyInstance } from "fastify";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import {
   AskInputSchema,
   ChatInputSchema,
-  DEFAULT_DEMO_CONFIG,
   LoginSchema,
   PredictionInputSchema,
   PushSubscribeSchema,
-  reduceMatchState,
   SignupSchema,
   SimulateInputSchema,
+  type ChatMessagePayload,
+  type LeaderboardEntry,
 } from "@krikbuzz/shared";
 import type { Database } from "../db.ts";
-import type { RedisBus } from "../redis.ts";
-import { getOptionalUser, hashPassword, makeRequireAdmin, requireAuth, verifyPassword, type JwtUser } from "../auth.ts";
+import { singleFlight, type RedisBus } from "../redis.ts";
+import {
+  DUMMY_SCRYPT_HASH,
+  hashPassword,
+  makeAuthGuards,
+  sanitizeText,
+  verifyPassword,
+  type JwtUser,
+} from "../auth.ts";
 import { answerMatchQuestion, moderateChatMessage, rowToBallEvent } from "../ai/services.ts";
 import { DemoSimulator, getLeaderboard, resetMatchEpoch, stepSimulation } from "../simulator/demoSimulator.ts";
-import { getVapidPublicKey } from "../push.ts";
+import { getVapidPublicKey, validatePushEndpoint } from "../push.ts";
+import { getEnv } from "../config/env.ts";
+import { metrics } from "../metrics.ts";
 
 export async function registerApiRoutes(
   app: FastifyInstance,
@@ -24,29 +34,82 @@ export async function registerApiRoutes(
   simulator: DemoSimulator,
   instanceId: string
 ): Promise<void> {
-  const requireAdmin = makeRequireAdmin(db);
+  const { getOptionalUser, requireAuth, requireAdmin } = makeAuthGuards(db, redis);
 
-  // 1. Health
-  app.get("/api/health", async () => {
+  async function enforceRateLimit(
+    reply: FastifyReply,
+    key: string,
+    windowMs: number,
+    max: number
+  ): Promise<boolean> {
+    const rate = await redis.checkRateLimit(key, windowMs, max);
+    if (!rate.allowed) {
+      reply.header("Retry-After", String(rate.retryAfterSec)).code(429).send({
+        error: "RATE_LIMITED",
+        retryAfterSec: rate.retryAfterSec,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  // 1. Health & Internal Metrics
+  app.get("/api/health", async (_req, reply) => {
     const [dbOk, redisOk] = await Promise.all([
       db.ping().catch(() => false),
       redis.ping().catch(() => false),
     ]);
-    return {
-      status: "ok",
+    return reply.code(dbOk ? 200 : 503).send({
+      status: dbOk ? "ok" : "error",
       instance: instanceId,
       db: dbOk ? "ok" : "error",
-      redis: redisOk ? "ok" : "error",
-    };
+      redis: redisOk ? "ok" : "degraded",
+    });
+  });
+
+  app.get("/internal/metrics", async (req, reply) => {
+    const env = getEnv();
+    if (env.METRICS_TOKEN) {
+      const expected = Buffer.from(`Bearer ${env.METRICS_TOKEN}`, "utf8");
+      const actual = Buffer.from(req.headers.authorization ?? "", "utf8");
+      if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+        return reply.code(401).send({ error: "UNAUTHORIZED" });
+      }
+    }
+    const body = metrics.renderPrometheus(instanceId, db.getPoolStats());
+    return reply.type("text/plain; version=0.0.4; charset=utf-8").send(body);
   });
 
   // 2. Auth
   app.post("/api/auth/signup", async (req, reply) => {
+    const env = getEnv();
+    if (!(await enforceRateLimit(reply, `krikbuzz:rl:signup:${req.ip}`, 60_000, 10))) return;
+    if (!(await enforceRateLimit(reply, `krikbuzz:rl:signup_day:${req.ip}`, 86_400_000, env.MAX_SIGNUPS_PER_IP_DAY))) {
+      return;
+    }
+
+    if (env.DEMO_MODE === "private" && env.DEMO_INVITE_CODE) {
+      const passcode = String(req.headers["x-demo-passcode"] ?? "");
+      if (passcode !== env.DEMO_INVITE_CODE) {
+        return reply.code(403).send({ error: "INVITE_REQUIRED", message: "Valid demo passcode required" });
+      }
+    }
+
     const parsed = SignupSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Invalid input" });
     }
-    const { email, password, name } = parsed.data;
+    const { email, password } = parsed.data;
+    const cleanName = sanitizeText(parsed.data.name);
+    if (!cleanName) {
+      return reply.code(400).send({ error: "VALIDATION_ERROR", message: "Valid display name required" });
+    }
+
+    const countRes = await db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM users`);
+    if (Number(countRes.rows[0]?.cnt ?? 0) >= env.MAX_TOTAL_USERS) {
+      return reply.code(429).send({ error: "DEMO_CAPACITY_REACHED", message: "Demo user capacity reached" });
+    }
+
     const passwordHash = await hashPassword(password);
 
     try {
@@ -55,14 +118,17 @@ export async function registerApiRoutes(
         `INSERT INTO users (email, password_hash, name, role)
          VALUES ($1, $2, $3, 'fan')
          RETURNING id, email, name, role`,
-        [email, passwordHash, name]
+        [email, passwordHash, cleanName]
       );
       const user = rows[0];
-      const token = app.jwt.sign({ id: user.id, email: user.email, name: user.name, role: user.role }, { expiresIn: "24h" });
+      const token = app.jwt.sign(
+        { id: user.id, email: user.email, name: user.name, role: user.role, jti: randomUUID() },
+        { expiresIn: "24h" }
+      );
       return reply.code(201).send({ token, user });
     } catch (err: unknown) {
       const code = (err as { code?: string }).code;
-      if (code === "23505" || String(err).includes("unique")) {
+      if (code === "23505" || /unique|duplicate key/i.test(String(err))) {
         return reply.code(409).send({ error: "EMAIL_EXISTS", message: "An account with this email already exists" });
       }
       throw err;
@@ -70,62 +136,111 @@ export async function registerApiRoutes(
   });
 
   app.post("/api/auth/login", async (req, reply) => {
+    if (!(await enforceRateLimit(reply, `krikbuzz:rl:login:${req.ip}`, 60_000, 10))) return;
+
     const parsed = LoginSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: "VALIDATION_ERROR", message: "Valid email and password required" });
     }
     const { email, password } = parsed.data;
+
+    const lockKey = `krikbuzz:auth:lock:${email}`;
+    if (await redis.getCache(lockKey)) {
+      return reply
+        .header("Retry-After", "900")
+        .code(429)
+        .send({ error: "ACCOUNT_LOCKED", message: "Too many failed login attempts. Try again later." });
+    }
+
     const { rows } = await db.query<{ id: string; email: string; name: string; role: "fan" | "admin"; password_hash: string }>(
       `SELECT id, email, name, role, password_hash FROM users WHERE LOWER(email) = $1 LIMIT 1`,
       [email]
     );
     if (rows.length === 0) {
+      await verifyPassword(password, DUMMY_SCRYPT_HASH);
       return reply.code(401).send({ error: "INVALID_CREDENTIALS", message: "Invalid email or password" });
     }
+
     const u = rows[0];
     const ok = await verifyPassword(password, u.password_hash);
     if (!ok) {
+      if (u.role === "admin") {
+        const fails = await redis.incrByWithTtl(`krikbuzz:auth:fail:${email}`, 1, 900);
+        if (fails >= 5) {
+          await redis.setCache(lockKey, "1", 900);
+        }
+      }
       return reply.code(401).send({ error: "INVALID_CREDENTIALS", message: "Invalid email or password" });
     }
+
+    if (u.role === "admin") {
+      await redis.delCache(`krikbuzz:auth:fail:${email}`);
+    }
+
     const user = { id: u.id, email: u.email, name: u.name, role: u.role };
-    const token = app.jwt.sign(user, { expiresIn: "24h" });
+    const token = app.jwt.sign(
+      { ...user, jti: randomUUID() },
+      { expiresIn: u.role === "admin" ? "2h" : "24h" }
+    );
     return reply.code(200).send({ token, user });
   });
 
-  // 3. Matches & Balls
-  app.get("/api/matches", async () => {
-    const { rows } = await db.query<{
-      id: string;
-      title: string;
-      team_a: string;
-      team_b: string;
-      team_a_short: string;
-      team_b_short: string;
-      status: string;
-      match_epoch: number;
-      last_seq: number;
-      current_innings: number;
-      state_json: unknown;
-    }>(`SELECT * FROM matches ORDER BY id ASC`);
+  app.post("/api/auth/logout", { preHandler: requireAuth }, async (req, reply) => {
+    const user = req.user as JwtUser;
+    if (user.jti) {
+      const ttlSec = user.exp ? Math.max(1, user.exp - Math.floor(Date.now() / 1000)) : 86_400;
+      await redis.revokeJti(user.jti, ttlSec);
+    }
+    return reply.code(200).send({ ok: true });
+  });
 
-    return {
-      matches: rows.map((m) => ({
-        id: m.id,
-        title: m.title,
-        teamA: m.team_a,
-        teamB: m.team_b,
-        teamAShort: m.team_a_short,
-        teamBShort: m.team_b_short,
-        status: m.status,
-        matchEpoch: Number(m.match_epoch),
-        lastSeq: Number(m.last_seq),
-        currentInnings: Number(m.current_innings),
-        scorecard: m.state_json,
-      })),
-    };
+  // 3. Matches & Balls
+  app.get("/api/matches", async (_req, reply) => {
+    metrics.touchRestPoll();
+    const cached = await redis.getCache("krikbuzz:cache:matches");
+    if (cached) {
+      return reply.type("application/json").send(cached);
+    }
+
+    const payload = await singleFlight("matches:list", async () => {
+      const { rows } = await db.query<{
+        id: string;
+        title: string;
+        team_a: string;
+        team_b: string;
+        team_a_short: string;
+        team_b_short: string;
+        status: string;
+        match_epoch: number;
+        last_seq: number;
+        current_innings: number;
+        state_json: unknown;
+      }>(`SELECT * FROM matches ORDER BY id ASC`);
+
+      const json = JSON.stringify({
+        matches: rows.map((m) => ({
+          id: m.id,
+          title: m.title,
+          teamA: m.team_a,
+          teamB: m.team_b,
+          teamAShort: m.team_a_short,
+          teamBShort: m.team_b_short,
+          status: m.status,
+          matchEpoch: Number(m.match_epoch),
+          lastSeq: Number(m.last_seq),
+          currentInnings: Number(m.current_innings),
+          scorecard: m.state_json,
+        })),
+      });
+      await redis.setCache("krikbuzz:cache:matches", json, 5);
+      return json;
+    });
+
+    return reply.type("application/json").send(payload);
   });
 
   app.get("/api/matches/:id/balls", async (req, reply) => {
+    metrics.touchRestPoll();
     const { id } = req.params as { id: string };
     const q = req.query as { since?: string; epoch?: string };
 
@@ -149,18 +264,37 @@ export async function registerApiRoutes(
     const lastSeq = Number(matchRes.rows[0].last_seq);
     const epoch = q.epoch !== undefined && Number.isInteger(Number(q.epoch)) ? Number(q.epoch) : currentEpoch;
 
-    const { rows } = await db.query<Record<string, unknown>>(
-      `SELECT * FROM balls
-       WHERE match_id = $1 AND match_epoch = $2 AND seq > $3
-       ORDER BY seq ASC`,
-      [id, epoch, since]
-    );
+    if (epoch === currentEpoch) {
+      const cachedBalls = await redis.getBallsFromRingBuffer(id, epoch, since, lastSeq);
+      if (cachedBalls !== null) {
+        return {
+          matchId: id,
+          matchEpoch: epoch,
+          lastSeq,
+          balls: cachedBalls,
+        };
+      }
+    }
+
+    const allBalls = await singleFlight(`balls:${id}:${epoch}`, async () => {
+      const { rows } = await db.query<Record<string, unknown>>(
+        `SELECT * FROM balls
+         WHERE match_id = $1 AND match_epoch = $2
+         ORDER BY seq ASC`,
+        [id, epoch]
+      );
+      const mapped = rows.map(rowToBallEvent);
+      if (epoch === currentEpoch && mapped.length > 0) {
+        await redis.hydrateBallRingBuffer(id, epoch, mapped);
+      }
+      return mapped;
+    });
 
     return {
       matchId: id,
       matchEpoch: epoch,
       lastSeq,
-      balls: rows.map(rowToBallEvent),
+      balls: allBalls.filter((b) => b.seq > since),
     };
   });
 
@@ -233,8 +367,8 @@ export async function registerApiRoutes(
       if (e.statusCode === 404 || e.statusCode === 400 || e.statusCode === 409) {
         return reply.code(e.statusCode).send({ error: e.code ?? "CONFLICT", message: e.message });
       }
-      if (e.code === "23505" || String(err).includes("unique")) {
-        return reply.code(409).send({ error: "DUPLICATE_PREDICTION", message: "Prediction already submitted for this over" });
+      if (e.code === "23505" || /unique|duplicate key/i.test(String(err))) {
+        return reply.code(409).send({ error: "PREDICTION_DUPLICATE", message: "Prediction already submitted for this over" });
       }
       throw err;
     }
@@ -270,13 +404,35 @@ export async function registerApiRoutes(
   });
 
   app.get("/api/matches/:id/leaderboard", async (req, reply) => {
+    metrics.touchRestPoll();
     const { id } = req.params as { id: string };
     const matchRes = await db.query<{ match_epoch: number }>(`SELECT match_epoch FROM matches WHERE id = $1`, [id]);
     if (matchRes.rows.length === 0) {
       return reply.code(404).send({ error: "MATCH_NOT_FOUND", message: "Match not found" });
     }
+    const epoch = Number(matchRes.rows[0].match_epoch);
     const user = await getOptionalUser(req);
-    const { leaderboard, currentUserRank } = await getLeaderboard(db, id, Number(matchRes.rows[0].match_epoch), user?.id);
+
+    const cacheKey = `krikbuzz:cache:leaderboard:${id}:${epoch}`;
+    let leaderboard: LeaderboardEntry[] | null = null;
+    const cached = await redis.getCache(cacheKey);
+    if (cached) {
+      try {
+        leaderboard = (JSON.parse(cached) as { leaderboard: LeaderboardEntry[] }).leaderboard;
+      } catch {
+        leaderboard = null;
+      }
+    }
+
+    if (!leaderboard) {
+      leaderboard = await singleFlight(`leaderboard:${id}:${epoch}`, async () => {
+        const res = await getLeaderboard(db, id, epoch);
+        await redis.setCache(cacheKey, JSON.stringify({ leaderboard: res.leaderboard }), 10);
+        return res.leaderboard;
+      });
+    }
+
+    const currentUserRank = user ? leaderboard.find((e) => e.userId === user.id) ?? null : null;
     return {
       matchId: id,
       leaderboard,
@@ -291,6 +447,11 @@ export async function registerApiRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Invalid message" });
     }
+    const cleanText = sanitizeText(parsed.data.text);
+    if (!cleanText) {
+      return reply.code(400).send({ error: "VALIDATION_ERROR", message: "Message text required" });
+    }
+
     const user = req.user as JwtUser;
     const matchRes = await db.query<{ match_epoch: number }>(`SELECT match_epoch FROM matches WHERE id = $1`, [id]);
     if (matchRes.rows.length === 0) {
@@ -298,16 +459,18 @@ export async function registerApiRoutes(
     }
     const matchEpoch = Number(matchRes.rows[0].match_epoch);
 
-    const rate = await redis.checkChatRateLimit(`krikbuzz:rl:chat:${id}:${user.id}`, Date.now(), 10_000, 5);
+    const rate = await redis.checkRateLimit(`krikbuzz:rl:chat:${id}:${user.id}`, 10_000, 5);
     if (!rate.allowed) {
+      metrics.incChatBlocked("rate_limit");
       return reply
         .header("Retry-After", String(rate.retryAfterSec))
         .code(429)
         .send({ error: "RATE_LIMITED", retryAfterSec: rate.retryAfterSec });
     }
 
-    const mod = await moderateChatMessage(parsed.data.text);
+    const mod = await moderateChatMessage(cleanText, redis);
     if (!mod.allowed) {
+      metrics.incChatBlocked(mod.tier === "tier2" ? "tier2_llm" : "tier1_filter");
       return reply.code(422).send({ error: "MODERATION_BLOCKED", reason: mod.reason ?? "Message violates community guidelines" });
     }
 
@@ -315,22 +478,25 @@ export async function registerApiRoutes(
       `INSERT INTO chat_messages (match_id, match_epoch, user_id, user_name, text)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING id, created_at`,
-      [id, matchEpoch, user.id, user.name, parsed.data.text]
+      [id, matchEpoch, user.id, user.name, cleanText]
     );
-    const message = {
+    const message: ChatMessagePayload = {
       id: rows[0].id,
       matchId: id,
       userId: user.id,
       userName: user.name,
-      text: parsed.data.text,
+      text: cleanText,
       createdAt: new Date(String(rows[0].created_at)).toISOString(),
     };
 
+    const msgJson = JSON.stringify(message);
+    await redis.pushChatCache(id, msgJson);
     await redis.publish(`krikbuzz:match:${id}:events`, JSON.stringify({ type: "chat", message }));
     return reply.code(201).send({ message });
   });
 
   app.get("/api/matches/:id/chat", async (req, reply) => {
+    metrics.touchRestPoll();
     const { id } = req.params as { id: string };
     const q = req.query as { limit?: string };
     const limit = Math.min(100, Math.max(1, Number(q.limit ?? 50) || 50));
@@ -340,46 +506,93 @@ export async function registerApiRoutes(
       return reply.code(404).send({ error: "MATCH_NOT_FOUND", message: "Match not found" });
     }
 
-    const { rows } = await db.query<{
-      id: string;
-      match_id: string;
-      user_id: string;
-      user_name: string;
-      text: string;
-      created_at: string;
-    }>(
-      `SELECT id, match_id, user_id, user_name, text, created_at
-       FROM chat_messages
-       WHERE match_id = $1
-       ORDER BY created_at DESC
-       LIMIT $2`,
-      [id, limit]
-    );
+    if (limit <= 50) {
+      const cached = await redis.getChatCache(id, limit);
+      if (cached) {
+        try {
+          return { messages: cached.map((item) => JSON.parse(item) as ChatMessagePayload) };
+        } catch {
+          // Fall through
+        }
+      }
+    }
 
-    return {
-      messages: rows.reverse().map((r) => ({
+    const messages = await singleFlight(`chat:${id}:${limit}`, async () => {
+      const { rows } = await db.query<{
+        id: string;
+        match_id: string;
+        user_id: string;
+        user_name: string;
+        text: string;
+        created_at: string;
+      }>(
+        `SELECT id, match_id, user_id, user_name, text, created_at
+         FROM chat_messages
+         WHERE match_id = $1
+         ORDER BY created_at DESC
+         LIMIT $2`,
+        [id, limit]
+      );
+      const list = rows.reverse().map((r) => ({
         id: r.id,
         matchId: r.match_id,
         userId: r.user_id,
         userName: r.user_name,
         text: r.text,
         createdAt: new Date(String(r.created_at)).toISOString(),
-      })),
-    };
+      }));
+      if (limit <= 50 && list.length > 0) {
+        await redis.hydrateChatCache(id, list.map((m) => JSON.stringify(m)));
+      }
+      return list;
+    });
+
+    return { messages };
   });
 
   // 6. Ask the Match
   app.post("/api/matches/:id/ask", async (req, reply) => {
+    metrics.touchRestPoll();
+    const env = getEnv();
+    if (env.REQUIRE_AUTH_FOR_ASK) {
+      await requireAuth(req, reply);
+      if (reply.sent) return;
+    }
+
     const { id } = req.params as { id: string };
+    const actor = (req.user as JwtUser | undefined)?.id ?? req.ip;
+    const minCap = env.DEMO_MODE === "private" ? 5 : 15;
+    const hrCap = env.DEMO_MODE === "private" ? 20 : 60;
+    if (!(await enforceRateLimit(reply, `krikbuzz:rl:ask_min:${id}:${actor}`, 60_000, minCap))) return;
+    if (!(await enforceRateLimit(reply, `krikbuzz:rl:ask_hr:${id}:${actor}`, 3_600_000, hrCap))) return;
+    if (env.DEMO_MODE === "private") {
+      if (!(await enforceRateLimit(reply, `krikbuzz:rl:ask_day:${id}:${actor}`, 86_400_000, 40))) return;
+    }
+
     const parsed = AskInputSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Question required" });
     }
-    const matchRes = await db.query<{ match_epoch: number }>(`SELECT match_epoch FROM matches WHERE id = $1`, [id]);
+    const cleanQ = sanitizeText(parsed.data.question);
+    if (!cleanQ) {
+      return reply.code(400).send({ error: "VALIDATION_ERROR", message: "Question required" });
+    }
+
+    const matchRes = await db.query<{ match_epoch: number; last_seq: number }>(
+      `SELECT match_epoch, last_seq FROM matches WHERE id = $1`,
+      [id]
+    );
     if (matchRes.rows.length === 0) {
       return reply.code(404).send({ error: "MATCH_NOT_FOUND", message: "Match not found" });
     }
-    const result = await answerMatchQuestion(db, id, Number(matchRes.rows[0].match_epoch), parsed.data.question);
+    const result = await answerMatchQuestion(
+      db,
+      id,
+      Number(matchRes.rows[0].match_epoch),
+      cleanQ,
+      redis,
+      Number(matchRes.rows[0].last_seq)
+    );
     return reply.code(200).send(result);
   });
 
@@ -415,7 +628,6 @@ export async function registerApiRoutes(
 
     const out = await stepSimulation(db, redis, id, forceEvent);
     if (!out.ball) {
-      // If match was completed, reset epoch and emit first ball so manual step always works
       await resetMatchEpoch(db, redis, id);
       const next = await stepSimulation(db, redis, id, forceEvent);
       return { ok: true, ball: next.ball, scorecard: next.scorecard };
@@ -433,18 +645,29 @@ export async function registerApiRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: "VALIDATION_ERROR", message: "Invalid push subscription" });
     }
-    const user = await getOptionalUser(req);
     const { matchId, subscription } = parsed.data;
+    const urlCheck = validatePushEndpoint(subscription.endpoint);
+    if (!urlCheck.valid) {
+      return reply.code(400).send({ error: "INVALID_PUSH_ENDPOINT", message: urlCheck.reason ?? "Invalid push endpoint" });
+    }
+
+    const env = getEnv();
+    const existing = await db.query(`SELECT 1 FROM push_subscriptions WHERE endpoint = $1 LIMIT 1`, [subscription.endpoint]);
+    if (existing.rows.length === 0) {
+      const countRes = await db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM push_subscriptions`);
+      if (Number(countRes.rows[0]?.cnt ?? 0) >= env.MAX_PUSH_SUBS_GLOBAL) {
+        return reply.code(429).send({ error: "PUSH_CAPACITY_REACHED", message: "Push subscription limit reached" });
+      }
+      if (!(await enforceRateLimit(reply, `krikbuzz:rl:push_ip:${req.ip}`, 86_400_000, 5))) return;
+    }
+
+    const user = await getOptionalUser(req);
     await db.query(
       `INSERT INTO push_subscriptions (user_id, match_id, endpoint, p256dh, auth)
        VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, match_id = EXCLUDED.match_id`,
+       ON CONFLICT (endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, match_id = EXCLUDED.match_id, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth`,
       [user?.id ?? null, matchId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth]
     );
     return reply.code(201).send({ ok: true });
   });
-
-  // Keep unused DEFAULT_DEMO_CONFIG/reduceMatchState import clean if needed by future checks
-  void DEFAULT_DEMO_CONFIG;
-  void reduceMatchState;
 }

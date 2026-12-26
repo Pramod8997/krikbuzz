@@ -6,12 +6,18 @@
   "scripts": {
     "dev:api": "corepack pnpm --filter @krikbuzz/api dev",
     "dev:web": "corepack pnpm --filter @krikbuzz/web dev",
-    "build": "corepack pnpm -r build",
+    "build": "corepack pnpm --filter @krikbuzz/shared build && corepack pnpm --filter @krikbuzz/api build && corepack pnpm --filter @krikbuzz/web build",
     "typecheck": "corepack pnpm -r typecheck",
-    "test:unit": "corepack pnpm --filter @krikbuzz/shared test && corepack pnpm --filter @krikbuzz/api test:unit",
-    "test:contract": "corepack pnpm --filter @krikbuzz/api test:contract",
-    "test:load": "node scripts/load-test.ts",
+    "lint": "node scripts/lint.mjs",
+    "test": "corepack pnpm test:unit && corepack pnpm test:contract",
+    "test:unit": "vitest run packages/shared apps/api/test/unit.test.ts",
+    "test:contract": "vitest run apps/api/test/contract.test.ts",
+    "test:load": "node --experimental-strip-types scripts/load-test.ts",
     "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.50.0",
+    "vitest": "^3.1.1"
   },
   "packageManager": "pnpm@12.31.0"
 }

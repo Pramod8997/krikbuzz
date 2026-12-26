@@ -1,21 +1,119 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-bg-canvas: var(--kb-bg-canvas);
+  --color-bg-surface: var(--kb-bg-surface);
+  --color-bg-elevated: var(--kb-bg-elevated);
+  --color-bg-glass: var(--kb-bg-glass);
+  --color-border-hairline: var(--kb-border-hairline);
+  --color-text-primary: var(--kb-text-primary);
+  --color-text-secondary: var(--kb-text-secondary);
+  --color-text-muted: var(--kb-text-muted);
+
+  --color-accent-live: var(--kb-accent-live);
+  --color-accent-six: var(--kb-accent-six);
+  --color-accent-four: var(--kb-accent-four);
+  --color-accent-gold: var(--kb-accent-gold);
+  --color-accent-warn: var(--kb-accent-warn);
+}
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --kb-bg-canvas: #07090d;
+  --kb-bg-surface: #10141c;
+  --kb-bg-elevated: #171d29;
+  --kb-bg-glass: rgba(16, 20, 28, 0.78);
+  --kb-border-hairline: rgba(255, 255, 255, 0.08);
+  --kb-border-specular: rgba(255, 255, 255, 0.14);
+  --kb-text-primary: #f4f6fa;
+  --kb-text-secondary: #a1aab9;
+  --kb-text-muted: #6c7587;
+
+  --kb-accent-live: #ff2a4b;
+  --kb-accent-six: #22c55e;
+  --kb-accent-four: #38bdf8;
+  --kb-accent-gold: #f5b915;
+  --kb-accent-warn: #f59e0b;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --kb-bg-canvas: #f6f5f0;
+  --kb-bg-surface: #ffffff;
+  --kb-bg-elevated: #efede6;
+  --kb-bg-glass: rgba(255, 255, 255, 0.86);
+  --kb-border-hairline: rgba(15, 17, 21, 0.09);
+  --kb-border-specular: rgba(15, 17, 21, 0.14);
+  --kb-text-primary: #0f1115;
+  --kb-text-secondary: #4a5260;
+  --kb-text-muted: #6f7785;
+
+  --kb-accent-live: #c81e1e;
+  --kb-accent-six: #0b6e4f;
+  --kb-accent-four: #0369a1;
+  --kb-accent-gold: #b45309;
+  --kb-accent-warn: #d97706;
+}
+
 @layer base {
-  :root {
-    color-scheme: dark;
-  }
   body {
-    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background-color: #0A0D12;
-    color: #F3F6FA;
+    font-family: var(--font-sans);
+    background-color: var(--kb-bg-canvas);
+    color: var(--kb-text-primary);
   }
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
 }
 
+.kb-list-item {
+  content-visibility: auto;
+  contain-intrinsic-size: 84px;
+}
+
+.kb-glass {
+  background-color: var(--kb-bg-glass);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border-color: var(--kb-border-specular);
+}
+
+@keyframes kb-wave-bar {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.kb-wave-bar {
+  transform-origin: center bottom;
+  animation: kb-wave-bar 0.72s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes kb-ribbon-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.kb-ribbon-in {
+  animation: kb-ribbon-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
+    animation: none !important;
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }

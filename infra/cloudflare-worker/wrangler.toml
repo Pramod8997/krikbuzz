@@ -1,0 +1,7 @@
+name = "krikbuzz-live-edge"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+BACKEND_ORIGIN = "https://origin.krikbuzz.example.com"
+VERCEL_ORIGIN = "https://krikbuzz-live.vercel.app"

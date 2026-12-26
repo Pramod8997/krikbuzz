@@ -25,7 +25,9 @@ interface SwGlobal {
   skipWaiting(): Promise<void>;
   clients: {
     claim(): Promise<void>;
-    matchAll(opts?: { type?: string; includeUncontrolled?: boolean }): Promise<Array<{ focus(): Promise<void>; navigate(url: string): Promise<unknown> }>>;
+    matchAll(opts?: { type?: string; includeUncontrolled?: boolean }): Promise<
+      Array<{ focus(): Promise<void>; navigate(url: string): Promise<unknown> }>
+    >;
     openWindow(url: string): Promise<unknown>;
   };
   registration: ServiceWorkerRegistration;
@@ -36,11 +38,11 @@ interface SwGlobal {
 }
 
 const sw = globalThis as unknown as SwGlobal;
-const CACHE_NAME = "krikbuzz-shell-v1";
+const CACHE_NAME = "krikbuzz-shell-v2";
 const WB_MANIFEST = (self as unknown as SwGlobal).__WB_MANIFEST || [];
 const PRECACHE_URLS = Array.from(
   new Set(["/", "/index.html", "/icon.svg", ...WB_MANIFEST.map((e) => e.url)])
-);
+).filter((u) => !u.startsWith("/api") && !u.startsWith("/ws"));
 
 sw.addEventListener("install", (event) => {
   event.waitUntil(
@@ -64,7 +66,13 @@ sw.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
-  if (url.origin !== location.origin || url.pathname.startsWith("/api") || url.pathname.startsWith("/ws")) {
+
+  // Strictly exclude /api and /ws from Service Worker HTTP caching
+  if (
+    url.origin !== location.origin ||
+    url.pathname.startsWith("/api") ||
+    url.pathname.startsWith("/ws")
+  ) {
     return;
   }
 
@@ -96,12 +104,12 @@ sw.addEventListener("fetch", (event) => {
   );
 });
 
-// Bonus 1: Wicket Push Notifications
+// Web Push Wicket Notifications (plain crisp copy, zero Unicode emojis)
 sw.addEventListener("push", (event) => {
   const data = event.data ? event.data.json() : {};
-  const title = data.title || "WICKET!";
+  const title = data.title || "WICKET";
   const options: NotificationOptions = {
-    body: data.body || "A wicket just fell in the live match!",
+    body: data.body || "A wicket just fell in the live match.",
     icon: "/icon.svg",
     badge: "/icon.svg",
     tag: data.tag || "krikbuzz-wicket",

@@ -1,6 +1,7 @@
 import {
   buildDeterministicCommentary,
   DEFAULT_DEMO_CONFIG,
+  formatOverDisplay,
   formatOvers,
   getBucket,
   reduceMatchState,
@@ -15,12 +16,27 @@ import type { Database } from "../db.ts";
 import type { RedisBus } from "../redis.ts";
 import { enhanceBallCommentaryAsync, generateInningsSummaryAsync, rowToBallEvent } from "../ai/services.ts";
 import { sendWicketPushNotifications } from "../push.ts";
+import { getEnv } from "../config/env.ts";
 
 const SHOT_ZONES = ["cover", "mid-wicket", "long-on", "third man", "square leg", "point", "straight"];
 const FIELDERS = ["M. Marsh", "S. Smith", "G. Maxwell", "P. Cummins", "V. Kohli", "R. Jadeja", "H. Pandya"];
 
 function pickRandom<T>(arr: T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
+}
+
+export function computeDeliveryOverPosition(
+  preLegalBalls: number,
+  isLegal: boolean
+): { overNumber: number; ballInOver: number; overDisplay: string } {
+  const overNumber = Math.floor(preLegalBalls / 6) + 1;
+  const postLegalBalls = preLegalBalls + (isLegal ? 1 : 0);
+  const ballInOver = postLegalBalls - (overNumber - 1) * 6;
+  return {
+    overNumber,
+    ballInOver,
+    overDisplay: formatOverDisplay(overNumber, ballInOver),
+  };
 }
 
 function generateDeliveryOutcome(
@@ -161,12 +177,11 @@ export async function stepSimulation(
     const activeInnings: 1 | 2 = preScorecard.innings1.isComplete ? 2 : 1;
     const innState = activeInnings === 1 ? preScorecard.innings1 : preScorecard.innings2;
     const nextSeq = Number(matchRow.last_seq) + 1;
-    const overNumber = Math.floor(innState.legalBalls / 6) + 1;
 
     const outcome = generateDeliveryOutcome(innState.isFreeHit, forceEvent);
     const totalRuns = outcome.runsOffBat + outcome.extraRuns;
     const postLegalBalls = innState.legalBalls + (outcome.isLegal ? 1 : 0);
-    const ballInOver = outcome.isLegal ? ((postLegalBalls - 1) % 6) + 1 : (innState.legalBalls % 6) + 1;
+    const { overNumber, ballInOver, overDisplay } = computeDeliveryOverPosition(innState.legalBalls, outcome.isLegal);
     const postRuns = innState.runs + totalRuns;
     const postWickets = innState.wickets + (outcome.isWicket ? 1 : 0);
     const postOvers = formatOvers(postLegalBalls);
@@ -190,7 +205,11 @@ export async function stepSimulation(
 
     const shotZone = outcome.runsOffBat > 0 ? pickRandom(SHOT_ZONES) : null;
     const fielderName = outcome.isWicket && (outcome.wicketType === "caught" || outcome.wicketType === "run_out") ? pickRandom(FIELDERS) : null;
-    const isSpinner = innState.currentBowler.includes("Yadav") || innState.currentBowler.includes("Patel") || innState.currentBowler.includes("Zampa") || innState.currentBowler.includes("Maxwell");
+    const isSpinner =
+      innState.currentBowler.includes("Yadav") ||
+      innState.currentBowler.includes("Patel") ||
+      innState.currentBowler.includes("Zampa") ||
+      innState.currentBowler.includes("Maxwell");
     const speedKph = isSpinner
       ? Math.round((84.5 + Math.random() * 8.5) * 10) / 10
       : Math.round((134.2 + Math.random() * 13.4) * 10) / 10;
@@ -218,7 +237,7 @@ export async function stepSimulation(
       innings: activeInnings,
       over: overNumber,
       ballInOver,
-      overDisplay: postOvers,
+      overDisplay,
       isLegal: outcome.isLegal,
       striker: innState.striker,
       nonStriker: innState.nonStriker,
@@ -241,14 +260,14 @@ export async function stepSimulation(
 
     const nextScorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, [...existingBalls, candidateBall]);
 
-    const insertRes = await tx.query<{ id: string; created_at: string }>(
+    const insertRes = await tx.query<{ id: string }>(
       `INSERT INTO balls (
         match_id, match_epoch, seq, innings, over_number, ball_in_over, is_legal,
         striker_name, non_striker_name, bowler_name, runs_off_bat, extra_runs, extra_type,
         total_runs, is_wicket, wicket_type, dismissed_batter, fielder_name, shot_zone,
         delivery_speed_kph, commentary, commentary_source, score_snapshot
       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'fallback',$22::jsonb)
-      RETURNING id, created_at`,
+      RETURNING id`,
       [
         matchId,
         matchEpoch,
@@ -284,7 +303,8 @@ export async function stepSimulation(
     );
 
     const postInn = activeInnings === 1 ? nextScorecard.innings1 : nextScorecard.innings2;
-    const inningsJustEnded = postInn.isComplete && !(activeInnings === 1 ? preScorecard.innings1.isComplete : preScorecard.innings2.isComplete);
+    const inningsJustEnded =
+      postInn.isComplete && !(activeInnings === 1 ? preScorecard.innings1.isComplete : preScorecard.innings2.isComplete);
     const overCompleted = (outcome.isLegal && postLegalBalls % 6 === 0) || inningsJustEnded;
 
     let scoredOver: { overNumber: number; actualRuns: number; actualBucket: ReturnType<typeof getBucket> } | null = null;
@@ -327,10 +347,13 @@ export async function stepSimulation(
   });
 
   if (txOut.ball && txOut.ballId) {
+    await redis.pushBallToRingBuffer(matchId, txOut.matchEpoch, txOut.ball);
+    await redis.delCache("krikbuzz:cache:matches");
     await redis.publish(`krikbuzz:match:${matchId}:events`, JSON.stringify({ type: "ball", ...txOut.ball }));
 
     if (txOut.scoredOver) {
       const { leaderboard } = await getLeaderboard(db, matchId, txOut.matchEpoch);
+      await redis.setCache(`krikbuzz:cache:leaderboard:${matchId}:${txOut.matchEpoch}`, JSON.stringify({ leaderboard }), 10);
       await redis.publish(
         `krikbuzz:match:${matchId}:events`,
         JSON.stringify({
@@ -372,10 +395,21 @@ export async function resetMatchEpoch(db: Database, redis: RedisBus, matchId: st
     return Number(res.rows[0].match_epoch);
   });
 
+  await redis.delCache("krikbuzz:cache:matches");
+  await redis.pruneEpochKeys(matchId, newEpoch - 2);
   await redis.publish(
     `krikbuzz:match:${matchId}:events`,
     JSON.stringify({ type: "match_reset", matchId, newEpoch, reason: "loop_restarted" })
   );
+
+  // Retain only last 3 epochs (newEpoch, newEpoch-1, newEpoch-2)
+  const minKeepEpoch = newEpoch - 2;
+  if (minKeepEpoch > 1) {
+    for (const table of ["balls", "predictions", "chat_messages", "innings_summaries"] as const) {
+      await db.query(`DELETE FROM ${table} WHERE match_id = $1 AND match_epoch < $2`, [matchId, minKeepEpoch]);
+    }
+  }
+
   return newEpoch;
 }
 
@@ -384,6 +418,7 @@ export class DemoSimulator {
   private intervalMs: number;
   private paused = false;
   private ticking = false;
+  private stopped = false;
   private readonly db: Database;
   private readonly redis: RedisBus;
   private readonly instanceId: string;
@@ -392,15 +427,17 @@ export class DemoSimulator {
     this.db = db;
     this.redis = redis;
     this.instanceId = instanceId;
-    this.intervalMs = Math.max(500, Number(process.env.SIMULATOR_INTERVAL_MS ?? 2500));
+    this.intervalMs = getEnv().SIMULATOR_INTERVAL_MS;
   }
 
   start(): void {
     if (this.timer) return;
-    this.scheduleNext();
+    this.stopped = false;
+    this.scheduleNext(this.intervalMs);
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -415,20 +452,25 @@ export class DemoSimulator {
     this.intervalMs = Math.max(300, Math.min(60000, ms));
   }
 
-  private scheduleNext(): void {
+  private scheduleNext(delayMs: number): void {
+    if (this.stopped) return;
     this.timer = setTimeout(async () => {
+      const started = Date.now();
       try {
         await this.tick();
       } catch {
         // Keep simulator loop alive across transient errors
       }
-      if (this.timer) this.scheduleNext();
-    }, this.intervalMs);
+      const elapsed = Date.now() - started;
+      if (!this.stopped) {
+        this.scheduleNext(Math.max(200, this.intervalMs - elapsed));
+      }
+    }, delayMs);
     this.timer.unref?.();
   }
 
   private async tick(): Promise<void> {
-    if (this.paused || this.ticking) return;
+    if (this.paused || this.ticking || this.stopped) return;
     this.ticking = true;
     try {
       const isLeader = await this.redis.acquireSimLock("krikbuzz:lock:simulator:demo", this.instanceId, 6000);

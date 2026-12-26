@@ -1,27 +1,64 @@
-import { useState } from "react";
-import { AuthModal } from "./components/AuthModal.tsx";
-import { AskTab, ChatTab, PredictTab } from "./components/InteractivePanels.tsx";
-import { LiveFeedTab, ScorecardTab, TimelineStrip } from "./components/LiveAndScorecard.tsx";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { ClipboardList, MessageSquare, Radio, Sparkles, Target } from "lucide-react";
+import { LiveFeedTab, QuickPredictStrip, TimelineStrip } from "./components/LiveAndScorecard.tsx";
 import { ScoreboardHeader } from "./components/ScoreboardHeader.tsx";
-import { matchActions, useMatchStore } from "./store/matchStore.ts";
+import { matchActions, useMatchSelector } from "./store/matchStore.ts";
+
+const ScorecardTab = lazy(() => import("./components/ScorecardTab.tsx"));
+const PredictTab = lazy(() =>
+  import("./components/InteractivePanels.tsx").then((m) => ({ default: m.PredictTab }))
+);
+const ChatTab = lazy(() =>
+  import("./components/InteractivePanels.tsx").then((m) => ({ default: m.ChatTab }))
+);
+const AskTab = lazy(() =>
+  import("./components/InteractivePanels.tsx").then((m) => ({ default: m.AskTab }))
+);
+const AuthModal = lazy(() => import("./components/AuthModal.tsx"));
 
 const TABS = [
-  { id: "live", label: "Live" },
-  { id: "scorecard", label: "Scorecard" },
-  { id: "predict", label: "Predict" },
-  { id: "chat", label: "Chat" },
-  { id: "ask", label: "Ask AI" },
+  { id: "live", label: "Live", Icon: Radio },
+  { id: "scorecard", label: "Scorecard", Icon: ClipboardList },
+  { id: "predict", label: "Predict", Icon: Target },
+  { id: "chat", label: "Chat", Icon: MessageSquare },
+  { id: "ask", label: "Ask AI", Icon: Sparkles },
 ] as const;
 
+function PanelFallback() {
+  return (
+    <div className="animate-pulse space-y-2.5 rounded-2xl border border-border-hairline bg-bg-surface p-4">
+      <div className="h-4 w-36 rounded bg-bg-elevated" />
+      <div className="h-20 w-full rounded-xl bg-bg-elevated" />
+    </div>
+  );
+}
+
 export function App() {
-  const { activeTab, announcement, wicketAnnouncement, highlightedSeq } = useMatchStore();
+  const activeTab = useMatchSelector((s) => s.activeTab);
+  const announcement = useMatchSelector((s) => s.announcement);
+  const wicketAnnouncement = useMatchSelector((s) => s.wicketAnnouncement);
+  const highlightedSeq = useMatchSelector((s) => s.highlightedSeq);
+  const selectedOver = useMatchSelector((s) => s.selectedOver);
+
   const [authOpen, setAuthOpen] = useState(false);
   const [scrolledBack, setScrolledBack] = useState(false);
-  const [desktopSide, setDesktopSide] = useState<"predict" | "chat" | "ask">("predict");
+  const [desktopCenter, setDesktopCenter] = useState<"live" | "scorecard">("live");
+  const [desktopRight, setDesktopRight] = useState<"chat" | "ask">("chat");
+
+  useEffect(() => {
+    const onScroll = () => {
+      const next = window.scrollY > 280;
+      setScrolledBack((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  // Jump center column back to Live automatically when an evidence chip or over bar highlights a ball
+  const effectiveCenter = highlightedSeq !== null || selectedOver !== null ? "live" : desktopCenter;
 
   return (
-    <div className="min-h-screen bg-[#0A0D12] pb-20 text-[#F3F6FA] lg:pb-6">
-      {/* Screen-reader live regions */}
+    <div className="min-h-screen bg-bg-canvas pb-24 text-text-primary lg:pb-8">
       <div className="sr-only" aria-live="polite">
         {announcement}
       </div>
@@ -31,80 +68,143 @@ export function App() {
 
       <ScoreboardHeader
         onOpenAuth={() => setAuthOpen(true)}
-        showJumpLive={scrolledBack || highlightedSeq !== null}
+        showJumpLive={scrolledBack || highlightedSeq !== null || selectedOver !== null}
         onJumpLive={() => {
           matchActions.clearHighlight();
           setScrolledBack(false);
+          setDesktopCenter("live");
           window.scrollTo({ top: 0, behavior: "smooth" });
         }}
       />
 
       <main className="mx-auto max-w-7xl px-3 pt-3 sm:px-5">
-        <TimelineStrip />
+        {/* Mobile & Tablet (< 1024px) */}
+        <div className="space-y-3 lg:hidden">
+          <TimelineStrip />
+          <QuickPredictStrip onRequireAuth={() => setAuthOpen(true)} />
+          <Suspense fallback={<PanelFallback />}>
+            {activeTab === "live" && <LiveFeedTab onScrollStateChange={setScrolledBack} />}
+            {activeTab === "scorecard" && <ScorecardTab />}
+            {activeTab === "predict" && <PredictTab onRequireAuth={() => setAuthOpen(true)} />}
+            {activeTab === "chat" && <ChatTab onRequireAuth={() => setAuthOpen(true)} />}
+            {activeTab === "ask" && <AskTab />}
+          </Suspense>
+        </div>
 
-        {/* Desktop 3-column Command Centre (lg+) */}
-        <div className="mt-3 hidden gap-4 lg:grid lg:grid-cols-12">
-          <section className="col-span-4 space-y-3" aria-label="Scorecard">
-            <ScorecardTab />
-          </section>
-          <section className="col-span-4 space-y-3" aria-label="Live ball by ball">
-            <LiveFeedTab onScrollStateChange={setScrolledBack} />
-          </section>
-          <section className="col-span-4 space-y-3" aria-label="Interactive fan hub">
-            <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/10 bg-[#131822] p-1">
-              {(["predict", "chat", "ask"] as const).map((tab) => (
+        {/* Desktop 3-Column Command Centre (>= 1024px / 1280px+) */}
+        <div className="hidden gap-4 lg:grid lg:grid-cols-[320px_minmax(0,1fr)_340px] xl:grid-cols-[340px_minmax(420px,1fr)_360px]">
+          {/* Left Column: Telemetry + Zero-Tab Predict + Leaderboard */}
+          <aside className="space-y-3" aria-label="Telemetry and prediction arena">
+            <TimelineStrip />
+            <QuickPredictStrip onRequireAuth={() => setAuthOpen(true)} />
+            <Suspense fallback={<PanelFallback />}>
+              <PredictTab onRequireAuth={() => setAuthOpen(true)} />
+            </Suspense>
+          </aside>
+
+          {/* Center Column: Segmented Live Commentary / Scorecard */}
+          <section className="space-y-3" aria-label="Match commentary and scorecard">
+            <div className="grid grid-cols-2 gap-1 rounded-xl border border-border-hairline bg-bg-surface p-1">
+              {(
+                [
+                  { id: "live", label: "Live Commentary" },
+                  { id: "scorecard", label: "Full Scorecard" },
+                ] as const
+              ).map((item) => (
                 <button
-                  key={tab}
+                  key={item.id}
                   type="button"
-                  onClick={() => setDesktopSide(tab)}
-                  className={`min-h-10 rounded-lg text-xs font-semibold capitalize transition ${
-                    desktopSide === tab ? "bg-[#38BDF8] text-[#082F49]" : "text-slate-300 hover:text-white"
+                  onClick={() => {
+                    if (item.id === "scorecard") matchActions.clearHighlight();
+                    setDesktopCenter(item.id);
+                  }}
+                  className={`min-h-9 rounded-lg text-xs font-semibold transition focus-visible:outline-2 focus-visible:outline-accent-four ${
+                    effectiveCenter === item.id
+                      ? "bg-accent-four text-[#041824]"
+                      : "text-text-secondary hover:text-text-primary"
                   }`}
                 >
-                  {tab === "ask" ? "Ask AI" : tab}
+                  {item.label}
                 </button>
               ))}
             </div>
-            {desktopSide === "predict" && <PredictTab onRequireAuth={() => setAuthOpen(true)} />}
-            {desktopSide === "chat" && <ChatTab onRequireAuth={() => setAuthOpen(true)} />}
-            {desktopSide === "ask" && <AskTab />}
-          </section>
-        </div>
 
-        {/* Mobile / Tablet single active tab view (< lg) */}
-        <div className="mt-3 lg:hidden">
-          {activeTab === "live" && <LiveFeedTab onScrollStateChange={setScrolledBack} />}
-          {activeTab === "scorecard" && <ScorecardTab />}
-          {activeTab === "predict" && <PredictTab onRequireAuth={() => setAuthOpen(true)} />}
-          {activeTab === "chat" && <ChatTab onRequireAuth={() => setAuthOpen(true)} />}
-          {activeTab === "ask" && <AskTab />}
+            {effectiveCenter === "live" ? (
+              <LiveFeedTab onScrollStateChange={setScrolledBack} />
+            ) : (
+              <Suspense fallback={<PanelFallback />}>
+                <ScorecardTab />
+              </Suspense>
+            )}
+          </section>
+
+          {/* Right Column: Segmented Fan Chat / Ask the Match AI */}
+          <aside className="space-y-3" aria-label="Fan chat and Ask AI">
+            <div className="grid grid-cols-2 gap-1 rounded-xl border border-border-hairline bg-bg-surface p-1">
+              {(
+                [
+                  { id: "chat", label: "Fan Chat" },
+                  { id: "ask", label: "Ask the Match AI" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setDesktopRight(item.id)}
+                  className={`min-h-9 rounded-lg text-xs font-semibold transition focus-visible:outline-2 focus-visible:outline-accent-four ${
+                    desktopRight === item.id
+                      ? "bg-accent-four text-[#041824]"
+                      : "text-text-secondary hover:text-text-primary"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            <Suspense fallback={<PanelFallback />}>
+              {desktopRight === "chat" ? (
+                <ChatTab onRequireAuth={() => setAuthOpen(true)} />
+              ) : (
+                <AskTab />
+              )}
+            </Suspense>
+          </aside>
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation */}
+      {/* Mobile Floating Frosted Glass Bottom Dock */}
       <nav
         aria-label="Primary match sections"
-        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-white/10 bg-[#0A0D12]/95 px-1 py-1 backdrop-blur-md lg:hidden"
+        className="fixed inset-x-3 z-30 mx-auto grid max-w-md grid-cols-5 gap-1 rounded-2xl border kb-glass p-1.5 shadow-2xl lg:hidden"
+        style={{ bottom: "max(12px, env(safe-area-inset-bottom))" }}
       >
-        {TABS.map((t) => {
-          const active = activeTab === t.id;
+        {TABS.map(({ id, label, Icon }) => {
+          const active = activeTab === id;
           return (
             <button
-              key={t.id}
+              key={id}
               type="button"
-              onClick={() => matchActions.setTab(t.id)}
+              onClick={() => matchActions.setTab(id)}
               aria-current={active ? "page" : undefined}
-              className={`min-h-11 rounded-lg px-1 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8] ${
-                active ? "bg-[#38BDF8]/15 text-[#38BDF8]" : "text-slate-400 hover:text-white"
+              className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[10px] font-semibold transition focus-visible:outline-2 focus-visible:outline-accent-four ${
+                active
+                  ? "bg-accent-four/18 text-accent-four"
+                  : "text-text-secondary hover:text-text-primary"
               }`}
             >
-              {t.label}
+              <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
+              <span>{label}</span>
             </button>
           );
         })}
       </nav>
 
-      {authOpen && <AuthModal onClose={() => setAuthOpen(false)} />}
+      {authOpen && (
+        <Suspense fallback={null}>
+          <AuthModal onClose={() => setAuthOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

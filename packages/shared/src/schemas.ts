@@ -21,13 +21,13 @@ export type PredictionBucket = z.infer<typeof BucketSchema>;
 
 export const SignupSchema = z.object({
   email: z.string().trim().toLowerCase().email(),
-  password: z.string().min(6).max(128),
+  password: z.string().min(6).max(72),
   name: z.string().trim().min(1).max(80),
 });
 
 export const LoginSchema = z.object({
   email: z.string().trim().toLowerCase().email(),
-  password: z.string().min(1),
+  password: z.string().min(1).max(72),
 });
 
 export const PredictionInputSchema = z.object({
@@ -37,11 +37,11 @@ export const PredictionInputSchema = z.object({
 });
 
 export const ChatInputSchema = z.object({
-  text: z.string().trim().min(1).max(500),
+  text: z.string().trim().min(1).max(300),
 });
 
 export const AskInputSchema = z.object({
-  question: z.string().trim().min(1).max(400),
+  question: z.string().trim().min(1).max(250),
 });
 
 export const SimulateInputSchema = z
@@ -249,13 +249,3 @@ export interface InningsSummaryPayload {
   highlights: string[];
 }
 
-export type WsServerEvent =
-  | ({ type: "ball" } & BallEvent)
-  | { type: "commentary_update"; seq: number; commentary: string; commentarySource: "ai" | "fallback" }
-  | { type: "scorecard_sync"; matchEpoch: number; scorecard: MatchScorecard; inningsSummaries: InningsSummaryPayload[] }
-  | { type: "chat"; message: ChatMessagePayload }
-  | { type: "leaderboard_update"; overScored: number; actualRuns: number; actualBucket: PredictionBucket; leaderboard: LeaderboardEntry[] }
-  | { type: "innings_summary"; innings: 1 | 2; headline: string; highlights: string[] }
-  | { type: "match_reset"; matchId: string; newEpoch: number; reason: string }
-  | { type: "replay_start"; fromSeq: number; count: number; epoch: number }
-  | { type: "replay_complete"; lastSeq: number; replayedCount: number };
