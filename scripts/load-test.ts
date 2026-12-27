@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 
-const NUM_CLIENTS = 50;
-const DISCONNECT_COUNT = 15;
-const TOTAL_BALLS = 20;
+const NUM_CLIENTS = Math.max(1, Number(process.env.LOAD_CLIENTS ?? 50) || 50);
+const DISCONNECT_COUNT = Math.max(
+  0,
+  Math.min(NUM_CLIENTS - 1, Number(process.env.LOAD_DISCONNECTS ?? 15) || 15)
+);
+const TOTAL_BALLS = Math.max(1, Number(process.env.LOAD_BALLS ?? 20) || 20);
 
 interface ClientTracker {
   id: number;
@@ -279,7 +282,7 @@ async function run() {
     await new Promise((r) => setTimeout(r, 120));
   }
 
-  // Wait for cross-instance Pub/Sub delivery convergence across all 50 clients
+  // Wait for cross-instance Pub/Sub delivery convergence across all clients
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     const states = new Set(trackers.map((t) => `${t.epoch}:${t.lastSeq}:${t.seqs.length}`));
@@ -287,6 +290,7 @@ async function run() {
     await new Promise((r) => setTimeout(r, 50));
   }
 
+  const memMb = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10;
   const baseline = trackers[NUM_CLIENTS - 1];
   assert.ok(baseline.totalDelivered >= TOTAL_BALLS, `Expected at least ${TOTAL_BALLS} balls delivered, got ${baseline.totalDelivered}`);
 
@@ -311,7 +315,7 @@ async function run() {
   console.log(
     `Load test PASSED: ${NUM_CLIENTS} clients x ${baseline.seqs.length} balls (${wsUrls.length} WS endpoint(s)), ${DISCONNECT_COUNT} mid-stream reconnects, 0 gaps/dups.`
   );
-  console.log(`Live receipt latency: p50=${p50}ms, p95=${p95}ms, max=${max}ms`);
+  console.log(`Live receipt latency: p50=${p50}ms, p95=${p95}ms, max=${max}ms (samples=${allLatencies.length}, rss=${memMb}MB)`);
   assert.ok(max < 1000, `Max latency ${max}ms exceeded 1000ms gate`);
 
   if (closeEmbedded) await closeEmbedded();
