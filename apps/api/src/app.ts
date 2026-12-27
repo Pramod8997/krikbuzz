@@ -70,6 +70,8 @@ export async function buildApp(opts?: { startSimulator?: boolean; env?: EnvConfi
   const prodOrigins = env.CORS_ORIGIN.length > 0 ? env.CORS_ORIGIN : env.ALLOWED_ORIGINS;
   await app.register(cors, {
     origin: env.NODE_ENV === "production" ? (prodOrigins.length > 0 ? prodOrigins : false) : true,
+    methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Request-ID", "X-Demo-Passcode"],
     credentials: true,
   });
 

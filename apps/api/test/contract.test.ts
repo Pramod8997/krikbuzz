@@ -433,6 +433,18 @@ describe("Frozen API & WebSocket contract tests", () => {
   });
 
   it("supports multi-match CRUD, manual scoring, undo_ball, match_overs replay, and chat isolation", async () => {
+    const preflightDel = await fetch(`${baseUrl}/api/matches/demo/chat/123`, {
+      method: "OPTIONS",
+      headers: {
+        origin: "https://krikbuzz-live-mu-ten.vercel.app",
+        "access-control-request-method": "DELETE",
+        "access-control-request-headers": "authorization",
+      },
+    });
+    assert.equal(preflightDel.status, 204);
+    const allowMethods = preflightDel.headers.get("access-control-allow-methods") ?? "";
+    assert.ok(allowMethods.includes("DELETE") && allowMethods.includes("PATCH"));
+
     // Clear lockout left by the preceding brute-force lockout test and use an isolated IP header for rate-limit separation
     await built.redis.delCache("krikbuzz:auth:lock:admin@krikbuzz.live");
     await built.redis.delCache("krikbuzz:auth:fail:admin@krikbuzz.live");
