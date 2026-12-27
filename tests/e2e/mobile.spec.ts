@@ -282,6 +282,16 @@ test("Desktop 1280x800 Command Theatre, 10-ball cap, Demo Fan non-admin visibili
     await aside.getByRole("button", { name: "Send message" }).click();
     await expect(aside.getByRole("alert")).toBeVisible();
 
+    await chatInput.fill("Fk u");
+    await aside.getByRole("button", { name: "Send message" }).click();
+    await expect(aside.getByRole("alert")).toBeVisible();
+
+    const channelStrip = header.getByRole("navigation", { name: "Live matches channel strip" });
+    await expect(channelStrip).toBeVisible();
+    await expect(channelStrip).toContainText("IND v AUS");
+    await expect(channelStrip).toContainText("ENG v NZ");
+    await expect(channelStrip).toContainText("SA v PAK");
+
     await simulateCommand(adminToken, { action: "reset" });
     await simulateCommand(adminToken, { forceEvent: "four" });
     await page.reload();

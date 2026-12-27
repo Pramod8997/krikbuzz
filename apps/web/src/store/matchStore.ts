@@ -669,6 +669,13 @@ export async function initMatchStore(): Promise<void> {
   if (navigator.onLine) {
     void refreshSideData();
   }
+
+  // Keep multi-match scoreboard cards & top channel bar synced every 3s when active in browser
+  window.setInterval(() => {
+    if (navigator.onLine && document.visibilityState === "visible") {
+      void matchActions.refreshMatchesList();
+    }
+  }, 3000);
 }
 
 async function refreshSideData() {
@@ -738,6 +745,9 @@ export const matchActions = {
   },
   setTab(activeTab: MatchState["activeTab"]) {
     emit({ activeTab });
+    if (activeTab === "matches" && navigator.onLine) {
+      void matchActions.refreshMatchesList();
+    }
   },
   async refreshMatchesList(): Promise<MatchSummaryItem[]> {
     try {

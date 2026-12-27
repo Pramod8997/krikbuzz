@@ -314,4 +314,40 @@ describe("API unit checks", () => {
       metrics.setActiveWs("m2", 0);
     }
   });
+
+  it("blocks censored, stretched, abbreviated, sexual, and regional profanity without false positives on cricket terms", () => {
+    const blocked = [
+      "Fk u",
+      "nin amman denga",
+      "U re sexy",
+      "Your bhoops are crazy",
+      "f*ck this bowler",
+      "s**t shot",
+      "b*tch please",
+      "fuuuuuck",
+      "sh1t",
+      "dick",
+      "you ass",
+      "chutiye",
+      "banchod",
+      "gand",
+    ];
+    for (const msg of blocked) {
+      assert.equal(deterministicModerationCheck(msg).allowed, false, `Expected blocked: "${msg}"`);
+    }
+
+    const allowed = [
+      "What a classic cover drive!",
+      "Mishit that one for a single",
+      "Sky's shot cleared long-on!",
+      "Pass the strike to Bumrah",
+      "Hello fans!",
+      "nice balls",
+      "What a killer yorker by Bumrah!",
+      "Bumrah destroyed his stumps!",
+    ];
+    for (const msg of allowed) {
+      assert.equal(deterministicModerationCheck(msg).allowed, true, `Expected allowed: "${msg}"`);
+    }
+  });
 });

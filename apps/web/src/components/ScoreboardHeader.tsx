@@ -273,6 +273,53 @@ export function ScoreboardHeader({
             )}
           </div>
         </div>
+
+        {/* Multi-Match Live Channel Switcher Strip (Apple TV / JioTV style) */}
+        {matchesList.length > 1 && (
+          <nav
+            aria-label="Live matches channel strip"
+            className="border-t border-border-hairline/70 bg-bg-canvas/45"
+          >
+            <div className="kb-scroll mx-auto flex h-8 max-w-7xl items-center gap-1.5 overflow-x-auto px-2.5 sm:px-5">
+              {matchesList.map((m) => {
+                const isSelected = m.id === matchId;
+                const sc = isSelected ? scorecard : m.scorecard;
+                const mInn = sc.currentInnings === 1 ? sc.innings1 : sc.innings2;
+                const isLive = m.status === "live";
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => void matchActions.selectMatch(m.id)}
+                    aria-label={`Watch ${m.teamA} vs ${m.teamB} live`}
+                    aria-current={isSelected ? "true" : undefined}
+                    className={`inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2 font-mono text-[10px] font-semibold tabular-nums transition focus-visible:outline-2 focus-visible:outline-accent-four sm:text-[11px] ${
+                      isSelected
+                        ? "border-accent-four/70 bg-accent-four/16 text-text-primary"
+                        : "border-border-hairline bg-bg-surface/80 text-text-secondary hover:border-accent-four/40 hover:text-text-primary"
+                    }`}
+                  >
+                    <LivePulseIcon size={7} active={isLive} />
+                    <TeamCrestBadge code={mInn.battingTeamShort} size={13} className="shrink-0" />
+                    <span>
+                      {m.teamAShort} v {m.teamBShort}
+                    </span>
+                    <span className="text-text-primary">
+                      {mInn.battingTeamShort} {mInn.runs}/{mInn.wickets} ({mInn.overs})
+                    </span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => matchActions.setTab("matches")}
+                className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded-full border border-border-hairline bg-bg-elevated px-2 text-[10px] font-semibold text-accent-four transition hover:border-accent-four/50 focus-visible:outline-2 focus-visible:outline-accent-four"
+              >
+                Hub ({matchesList.length})
+              </button>
+            </div>
+          </nav>
+        )}
       </header>
 
       {pushMsg && (

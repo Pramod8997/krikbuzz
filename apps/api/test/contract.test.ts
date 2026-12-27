@@ -736,4 +736,55 @@ describe("Custom ADMIN_USERNAME login compatibility", () => {
       loadEnv(process.env);
     }
   });
+
+  it("seeds 3 showcase matches, ticks multiple live matches concurrently, and rejects profanity/slang bypasses", async () => {
+    const liveSimEnv = loadEnv({ ...process.env, SIMULATOR_INTERVAL_MS: "350" });
+    const simBuilt = await buildApp({ startSimulator: true, env: liveSimEnv });
+    try {
+      await simBuilt.app.listen({ port: 0, host: "127.0.0.1" });
+      const addr = simBuilt.app.server.address() as AddressInfo;
+      const simBaseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const ipHdr = { "x-forwarded-for": "10.99.0.30" };
+      const fanRes = await fetch(`${simBaseUrl}/api/auth/signup`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...ipHdr },
+        body: JSON.stringify({ email: `mod-fan-${Date.now()}@example.com`, password: "Password123!", name: "Mod Fan" }),
+      });
+      assert.equal(fanRes.status, 201);
+      const fanAuth = (await fanRes.json()) as { token: string };
+
+      for (const bad of ["Fk u", "nin amman denga", "U re sexy", "f*ck off"]) {
+        const res = await fetch(`${simBaseUrl}/api/matches/demo/chat`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${fanAuth.token}`, ...ipHdr },
+          body: JSON.stringify({ text: bad }),
+        });
+        assert.equal(res.status, 422, `Expected 422 for "${bad}", got ${res.status}`);
+      }
+
+      // Querying GET /api/matches marks viewer demand active and seeds/ticks all 3 live matches concurrently
+      const initialRes = await fetch(`${simBaseUrl}/api/matches`);
+      assert.equal(initialRes.status, 200);
+      const initialBody = (await initialRes.json()) as { matches: Array<{ id: string; lastSeq: number }> };
+      assert.ok(initialBody.matches.some((m) => m.id === "demo"));
+      assert.ok(initialBody.matches.some((m) => m.id === "eng-nz"));
+      assert.ok(initialBody.matches.some((m) => m.id === "sa-pak"));
+
+      let progressingCount = 0;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise((r) => setTimeout(r, 350));
+        const r = await fetch(`${simBaseUrl}/api/matches`);
+        const body = (await r.json()) as { matches: Array<{ id: string; lastSeq: number }> };
+        progressingCount = ["demo", "eng-nz", "sa-pak"].filter(
+          (id) => (body.matches.find((m) => m.id === id)?.lastSeq ?? 0) >= 2
+        ).length;
+        if (progressingCount === 3) break;
+      }
+      assert.equal(progressingCount, 3, "Expected all 3 live showcase matches to progress concurrently");
+    } finally {
+      await simBuilt.app.close();
+      loadEnv(process.env);
+    }
+  });
 });

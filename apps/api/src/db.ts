@@ -2,7 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { DEFAULT_DEMO_CONFIG, reduceMatchState } from "@krikbuzz/shared";
+import { buildMatchConfig, DEFAULT_DEMO_CONFIG, reduceMatchState } from "@krikbuzz/shared";
 import { hashPassword } from "./auth.ts";
 import { getEnv } from "./config/env.ts";
 
@@ -169,23 +169,50 @@ async function migrateAndSeed(db: Database, adminPassword: string, adminUsername
       ["fan@krikbuzz.live", fanHash]
     );
 
-    const initialScorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, []);
-    await tx.query(
-      `INSERT INTO matches (id, title, team_a, team_b, team_a_short, team_b_short, format_overs, status, match_epoch, last_seq, current_innings, state_json, config_json, auto_sim)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'live', 1, 0, 1, $8::jsonb, $9::jsonb, TRUE)
-       ON CONFLICT (id) DO UPDATE
-         SET config_json = COALESCE(matches.config_json, EXCLUDED.config_json)`,
-      [
-        DEFAULT_DEMO_CONFIG.id,
-        DEFAULT_DEMO_CONFIG.title,
-        DEFAULT_DEMO_CONFIG.teamA,
-        DEFAULT_DEMO_CONFIG.teamB,
-        DEFAULT_DEMO_CONFIG.teamAShort,
-        DEFAULT_DEMO_CONFIG.teamBShort,
-        DEFAULT_DEMO_CONFIG.formatOvers,
-        JSON.stringify(initialScorecard),
-        JSON.stringify(DEFAULT_DEMO_CONFIG),
-      ]
-    );
+    const showcaseConfigs = [
+      DEFAULT_DEMO_CONFIG,
+      buildMatchConfig({
+        id: "eng-nz",
+        title: "England vs New Zealand — Krikbuzz T5 Live",
+        teamA: "England",
+        teamB: "New Zealand",
+        teamAShort: "ENG",
+        teamBShort: "NZ",
+        formatOvers: 5,
+      }),
+      buildMatchConfig({
+        id: "sa-pak",
+        title: "South Africa vs Pakistan — Krikbuzz T5 Live",
+        teamA: "South Africa",
+        teamB: "Pakistan",
+        teamAShort: "SA",
+        teamBShort: "PAK",
+        formatOvers: 5,
+      }),
+    ];
+
+    for (const cfg of showcaseConfigs) {
+      const initialScorecard = reduceMatchState(cfg, []);
+      const conflictClause =
+        cfg.id === "demo"
+          ? `ON CONFLICT (id) DO UPDATE SET config_json = COALESCE(matches.config_json, EXCLUDED.config_json)`
+          : `ON CONFLICT (id) DO NOTHING`;
+      await tx.query(
+        `INSERT INTO matches (id, title, team_a, team_b, team_a_short, team_b_short, format_overs, status, match_epoch, last_seq, current_innings, state_json, config_json, auto_sim)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'live', 1, 0, 1, $8::jsonb, $9::jsonb, TRUE)
+         ${conflictClause}`,
+        [
+          cfg.id,
+          cfg.title,
+          cfg.teamA,
+          cfg.teamB,
+          cfg.teamAShort,
+          cfg.teamBShort,
+          cfg.formatOvers,
+          JSON.stringify(initialScorecard),
+          JSON.stringify(cfg),
+        ]
+      );
+    }
   });
 }

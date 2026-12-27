@@ -594,6 +594,8 @@ export async function resetMatchEpoch(db: Database, redis: RedisBus, matchId: st
   return newEpoch;
 }
 
+const SHOWCASE_MATCH_IDS = new Set(["demo", "eng-nz", "sa-pak"]);
+
 export class DemoSimulator {
   private timer: NodeJS.Timeout | null = null;
   private intervalMs: number;
@@ -663,8 +665,10 @@ export class DemoSimulator {
 
       for (const match of rows) {
         if (match.status === "scheduled") continue;
-        // Strict per-match demand check: only tick a match if actively opened/viewed (or seed first 2 balls of demo)
-        if (!metrics.isSimDemandActive(match.id) && !(match.id === "demo" && Number(match.last_seq) < 2)) {
+        // Tick all live auto_sim matches concurrently whenever at least one viewer is active
+        // (background simulation uses 0 Gemini tokens; only open matches can trigger Gemini features)
+        const needsInitialSeed = SHOWCASE_MATCH_IDS.has(match.id) && Number(match.last_seq) < 2;
+        if (!metrics.isSimDemandActive() && !needsInitialSeed) {
           continue;
         }
         const isLeader = await this.redis.acquireSimLock(`krikbuzz:lock:simulator:${match.id}`, this.instanceId, 6000);
@@ -677,8 +681,8 @@ export class DemoSimulator {
           continue;
         }
         if (match.status === "completed") {
-          // Only loop the default demo match indefinitely; admin-created matches finish cleanly
-          if (match.id === "demo" && ageMs >= 10000) {
+          // Loop default showcase matches indefinitely when active; custom matches stay completed
+          if (SHOWCASE_MATCH_IDS.has(match.id) && ageMs >= 10000) {
             await resetMatchEpoch(this.db, this.redis, match.id);
           }
           continue;
