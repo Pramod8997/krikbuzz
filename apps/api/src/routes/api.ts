@@ -2,14 +2,21 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import {
   AskInputSchema,
+  buildMatchConfig,
   ChatInputSchema,
+  CreateMatchSchema,
+  GoogleAuthSchema,
   LoginSchema,
   PredictionInputSchema,
   PushSubscribeSchema,
+  reduceMatchState,
   SignupSchema,
   SimulateInputSchema,
+  UpdateMatchSchema,
   type ChatMessagePayload,
   type LeaderboardEntry,
+  type MatchConfig,
+  type MatchScorecard,
 } from "@krikbuzz/shared";
 import type { Database } from "../db.ts";
 import { singleFlight, type RedisBus } from "../redis.ts";
@@ -21,8 +28,16 @@ import {
   verifyPassword,
   type JwtUser,
 } from "../auth.ts";
-import { answerMatchQuestion, moderateChatMessage, rowToBallEvent } from "../ai/services.ts";
-import { DemoSimulator, getLeaderboard, resetMatchEpoch, stepSimulation } from "../simulator/demoSimulator.ts";
+import { answerMatchQuestion, moderateChatMessage } from "../ai/services.ts";
+import {
+  DemoSimulator,
+  getLeaderboard,
+  loadMatchBalls,
+  resetMatchEpoch,
+  rowToMatchConfig,
+  stepSimulation,
+  undoLastBall,
+} from "../simulator/demoSimulator.ts";
 import { getVapidPublicKey, validatePushEndpoint } from "../push.ts";
 import { getEnv } from "../config/env.ts";
 import { metrics } from "../metrics.ts";
@@ -140,11 +155,13 @@ export async function registerApiRoutes(
 
     const parsed = LoginSchema.safeParse(req.body);
     if (!parsed.success) {
-      return reply.code(400).send({ error: "VALIDATION_ERROR", message: "Valid email and password required" });
+      return reply.code(400).send({ error: "VALIDATION_ERROR", message: "Valid email/ID and password required" });
     }
-    const { email, password } = parsed.data;
+    const identifier = parsed.data.email.trim();
+    const { password } = parsed.data;
+    const normId = identifier.toLowerCase();
 
-    const lockKey = `krikbuzz:auth:lock:${email}`;
+    const lockKey = `krikbuzz:auth:lock:${normId}`;
     if (await redis.getCache(lockKey)) {
       return reply
         .header("Retry-After", "900")
@@ -152,29 +169,36 @@ export async function registerApiRoutes(
         .send({ error: "ACCOUNT_LOCKED", message: "Too many failed login attempts. Try again later." });
     }
 
-    const { rows } = await db.query<{ id: string; email: string; name: string; role: "fan" | "admin"; password_hash: string }>(
-      `SELECT id, email, name, role, password_hash FROM users WHERE LOWER(email) = $1 LIMIT 1`,
-      [email]
+    const { rows } = await db.query<{
+      id: string;
+      email: string;
+      name: string;
+      role: "fan" | "admin";
+      password_hash: string | null;
+    }>(
+      `SELECT id, email, name, role, password_hash FROM users WHERE LOWER(email) = $1 OR username = $2 LIMIT 1`,
+      [normId, identifier]
     );
-    if (rows.length === 0) {
+    const u = rows[0];
+    const storedHash = u?.password_hash;
+    if (!u || !storedHash) {
       await verifyPassword(password, DUMMY_SCRYPT_HASH);
-      return reply.code(401).send({ error: "INVALID_CREDENTIALS", message: "Invalid email or password" });
+      return reply.code(401).send({ error: "INVALID_CREDENTIALS", message: "Invalid email/ID or password" });
     }
 
-    const u = rows[0];
-    const ok = await verifyPassword(password, u.password_hash);
+    const ok = await verifyPassword(password, storedHash);
     if (!ok) {
       if (u.role === "admin") {
-        const fails = await redis.incrByWithTtl(`krikbuzz:auth:fail:${email}`, 1, 900);
+        const fails = await redis.incrByWithTtl(`krikbuzz:auth:fail:${normId}`, 1, 900);
         if (fails >= 5) {
           await redis.setCache(lockKey, "1", 900);
         }
       }
-      return reply.code(401).send({ error: "INVALID_CREDENTIALS", message: "Invalid email or password" });
+      return reply.code(401).send({ error: "INVALID_CREDENTIALS", message: "Invalid email/ID or password" });
     }
 
     if (u.role === "admin") {
-      await redis.delCache(`krikbuzz:auth:fail:${email}`);
+      await redis.delCache(`krikbuzz:auth:fail:${normId}`);
     }
 
     const user = { id: u.id, email: u.email, name: u.name, role: u.role };
@@ -182,6 +206,40 @@ export async function registerApiRoutes(
       { ...user, jti: randomUUID() },
       { expiresIn: u.role === "admin" ? "2h" : "24h" }
     );
+    return reply.code(200).send({ token, user });
+  });
+
+  app.post("/api/auth/google", async (req, reply) => {
+    const env = getEnv();
+    if (!env.GOOGLE_CLIENT_ID?.trim()) {
+      return reply.code(501).send({
+        error: "GOOGLE_NOT_CONFIGURED",
+        message: "Google sign-in will be enabled once configured.",
+      });
+    }
+    const parsed = GoogleAuthSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "VALIDATION_ERROR", message: "Valid Google token required" });
+    }
+    const tokenRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(parsed.data.idToken)}`);
+    if (!tokenRes.ok) {
+      return reply.code(401).send({ error: "INVALID_GOOGLE_TOKEN", message: "Google token verification failed" });
+    }
+    const info = (await tokenRes.json()) as { aud?: string; sub?: string; email?: string; email_verified?: string; name?: string };
+    if (info.aud !== env.GOOGLE_CLIENT_ID || info.email_verified !== "true" || !info.email || !info.sub) {
+      return reply.code(401).send({ error: "INVALID_GOOGLE_TOKEN", message: "Unverified Google identity" });
+    }
+    const cleanEmail = info.email.toLowerCase().trim();
+    const cleanName = sanitizeText(info.name || cleanEmail.split("@")[0]) || "Fan";
+    const { rows } = await db.query<{ id: string; email: string; name: string; role: "fan" | "admin" }>(
+      `INSERT INTO users (email, name, role, auth_provider, provider_subject)
+       VALUES ($1, $2, 'fan', 'google', $3)
+       ON CONFLICT (email) DO UPDATE SET auth_provider = 'google', provider_subject = EXCLUDED.provider_subject
+       RETURNING id, email, name, role`,
+      [cleanEmail, cleanName, info.sub]
+    );
+    const user = rows[0];
+    const token = app.jwt.sign({ ...user, jti: randomUUID() }, { expiresIn: "24h" });
     return reply.code(200).send({ token, user });
   });
 
@@ -215,27 +273,36 @@ export async function registerApiRoutes(
         team_b: string;
         team_a_short: string;
         team_b_short: string;
+        format_overs: number;
         status: string;
         match_epoch: number;
         last_seq: number;
         current_innings: number;
-        state_json: unknown;
-      }>(`SELECT * FROM matches ORDER BY id ASC`);
+        auto_sim: boolean;
+        config_json: Partial<MatchConfig> | null;
+        state_json: MatchScorecard;
+      }>(`SELECT * FROM matches ORDER BY (id = 'demo') DESC, updated_at DESC, id ASC`);
 
       const json = JSON.stringify({
-        matches: rows.map((m) => ({
-          id: m.id,
-          title: m.title,
-          teamA: m.team_a,
-          teamB: m.team_b,
-          teamAShort: m.team_a_short,
-          teamBShort: m.team_b_short,
-          status: m.status,
-          matchEpoch: Number(m.match_epoch),
-          lastSeq: Number(m.last_seq),
-          currentInnings: Number(m.current_innings),
-          scorecard: m.state_json,
-        })),
+        matches: rows.map((m) => {
+          const config = rowToMatchConfig(m);
+          return {
+            id: m.id,
+            title: m.title,
+            teamA: m.team_a,
+            teamB: m.team_b,
+            teamAShort: m.team_a_short,
+            teamBShort: m.team_b_short,
+            formatOvers: Number(m.format_overs ?? config.formatOvers),
+            status: m.status,
+            matchEpoch: Number(m.match_epoch),
+            lastSeq: Number(m.last_seq),
+            currentInnings: Number(m.current_innings),
+            autoSim: Boolean(m.auto_sim ?? true),
+            config,
+            scorecard: m.state_json?.innings1 ? m.state_json : reduceMatchState(config, []),
+          };
+        }),
       });
       await redis.setCache("krikbuzz:cache:matches", json, 5);
       return json;
@@ -244,9 +311,165 @@ export async function registerApiRoutes(
     return reply.type("application/json").send(payload);
   });
 
-  app.get("/api/matches/:id/balls", async (req, reply) => {
-    metrics.touchRestPoll();
+  app.post("/api/matches", { preHandler: requireAdmin }, async (req, reply) => {
+    const parsed = CreateMatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Invalid match" });
+    }
+    const d = parsed.data;
+    const baseSlug = `${d.teamAShort.toLowerCase()}-vs-${d.teamBShort.toLowerCase()}`.replace(/[^a-z0-9_-]/g, "");
+    const matchId = d.id || `${baseSlug}-${Date.now().toString(36).slice(-4)}`.slice(0, 32);
+    const config = buildMatchConfig({
+      id: matchId,
+      title: sanitizeText(d.title),
+      teamA: sanitizeText(d.teamA),
+      teamB: sanitizeText(d.teamB),
+      teamAShort: d.teamAShort,
+      teamBShort: d.teamBShort,
+      formatOvers: d.formatOvers,
+      teamAPlayers: d.teamAPlayers,
+      teamBPlayers: d.teamBPlayers,
+      teamABowlers: d.teamABowlers,
+      teamBBowlers: d.teamBBowlers,
+    });
+    const scorecard = { ...reduceMatchState(config, []), status: d.status };
+
+    try {
+      await db.query(
+        `INSERT INTO matches (
+          id, title, team_a, team_b, team_a_short, team_b_short, format_overs, status,
+          match_epoch, last_seq, current_innings, state_json, config_json, auto_sim, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,0,1,$9::jsonb,$10::jsonb,$11,NOW())`,
+        [
+          config.id,
+          config.title,
+          config.teamA,
+          config.teamB,
+          config.teamAShort,
+          config.teamBShort,
+          config.formatOvers,
+          d.status,
+          JSON.stringify(scorecard),
+          JSON.stringify(config),
+          d.autoSim,
+        ]
+      );
+    } catch (err: unknown) {
+      if ((err as { code?: string }).code === "23505" || /unique|duplicate key/i.test(String(err))) {
+        return reply.code(409).send({ error: "MATCH_EXISTS", message: "Match ID already exists" });
+      }
+      throw err;
+    }
+
+    await redis.delCache("krikbuzz:cache:matches");
+    return reply.code(201).send({
+      match: {
+        id: config.id,
+        title: config.title,
+        teamA: config.teamA,
+        teamB: config.teamB,
+        teamAShort: config.teamAShort,
+        teamBShort: config.teamBShort,
+        formatOvers: config.formatOvers,
+        status: d.status,
+        matchEpoch: 1,
+        lastSeq: 0,
+        currentInnings: 1,
+        autoSim: d.autoSim,
+        config,
+        scorecard,
+      },
+    });
+  });
+
+  app.patch("/api/matches/:id", { preHandler: requireAdmin }, async (req, reply) => {
     const { id } = req.params as { id: string };
+    const parsed = UpdateMatchSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Invalid update" });
+    }
+    const existing = await db.query<{
+      id: string;
+      title: string;
+      team_a: string;
+      team_b: string;
+      team_a_short: string;
+      team_b_short: string;
+      format_overs: number;
+      status: string;
+      auto_sim: boolean;
+      match_epoch: number;
+      config_json: Partial<MatchConfig> | null;
+      state_json: MatchScorecard;
+    }>(`SELECT * FROM matches WHERE id = $1`, [id]);
+    if (existing.rows.length === 0) {
+      return reply.code(404).send({ error: "MATCH_NOT_FOUND", message: "Match not found" });
+    }
+    const cur = existing.rows[0];
+    const patch = parsed.data;
+    const nextConfig = buildMatchConfig({
+      id: cur.id,
+      title: patch.title ? sanitizeText(patch.title) : cur.title,
+      teamA: patch.teamA ? sanitizeText(patch.teamA) : cur.team_a,
+      teamB: patch.teamB ? sanitizeText(patch.teamB) : cur.team_b,
+      teamAShort: patch.teamAShort ?? cur.team_a_short,
+      teamBShort: patch.teamBShort ?? cur.team_b_short,
+      formatOvers: patch.formatOvers ?? Number(cur.format_overs),
+      teamAPlayers: cur.config_json?.teamAPlayers,
+      teamBPlayers: cur.config_json?.teamBPlayers,
+      teamABowlers: cur.config_json?.teamABowlers,
+      teamBBowlers: cur.config_json?.teamBBowlers,
+    });
+    const nextStatus = patch.status ?? (cur.status as MatchScorecard["status"]);
+    const nextAutoSim = patch.autoSim ?? Boolean(cur.auto_sim);
+    const balls = await loadMatchBalls(db, id, Number(cur.match_epoch));
+    const nextScorecard = { ...reduceMatchState(nextConfig, balls), status: nextStatus };
+
+    await db.query(
+      `UPDATE matches
+       SET title = $2, team_a = $3, team_b = $4, team_a_short = $5, team_b_short = $6,
+           format_overs = $7, status = $8, auto_sim = $9, config_json = $10::jsonb,
+           state_json = $11::jsonb, updated_at = NOW()
+       WHERE id = $1`,
+      [
+        id,
+        nextConfig.title,
+        nextConfig.teamA,
+        nextConfig.teamB,
+        nextConfig.teamAShort,
+        nextConfig.teamBShort,
+        nextConfig.formatOvers,
+        nextStatus,
+        nextAutoSim,
+        JSON.stringify(nextConfig),
+        JSON.stringify(nextScorecard),
+      ]
+    );
+    await redis.delCache("krikbuzz:cache:matches");
+    await redis.publish(`krikbuzz:match:${id}:events`, JSON.stringify({ type: "match_updated", matchId: id, status: nextStatus, autoSim: nextAutoSim }));
+    return { ok: true, id, status: nextStatus, autoSim: nextAutoSim, config: nextConfig, scorecard: nextScorecard };
+  });
+
+  app.delete("/api/matches/:id", { preHandler: requireAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const delRes = await db.query<{ id: string; match_epoch: number }>(
+      `DELETE FROM matches WHERE id = $1 RETURNING id, match_epoch`,
+      [id]
+    );
+    if (delRes.rows.length === 0) {
+      return reply.code(404).send({ error: "MATCH_NOT_FOUND", message: "Match not found" });
+    }
+    const maxEpoch = Number(delRes.rows[0].match_epoch);
+    await redis.delCache("krikbuzz:cache:matches");
+    await redis.hydrateChatCache(id, []);
+    await redis.pruneEpochKeys(id, maxEpoch + 1);
+    await redis.publish(`krikbuzz:match:${id}:events`, JSON.stringify({ type: "match_deleted", matchId: id }));
+    return { ok: true, deletedId: id };
+  });
+
+  app.get("/api/matches/:id/balls", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    metrics.touchRestPoll(id);
     const q = req.query as { since?: string; epoch?: string };
 
     let since = 0;
@@ -282,13 +505,7 @@ export async function registerApiRoutes(
     }
 
     const allBalls = await singleFlight(`balls:${id}:${epoch}`, async () => {
-      const { rows } = await db.query<Record<string, unknown>>(
-        `SELECT * FROM balls
-         WHERE match_id = $1 AND match_epoch = $2
-         ORDER BY seq ASC`,
-        [id, epoch]
-      );
-      const mapped = rows.map(rowToBallEvent);
+      const mapped = await loadMatchBalls(db, id, epoch);
       if (epoch === currentEpoch && mapped.length > 0) {
         await redis.hydrateBallRingBuffer(id, epoch, mapped);
       }
@@ -334,7 +551,7 @@ export async function registerApiRoutes(
         }
 
         const ballCheck = await tx.query(
-          `SELECT 1 FROM balls WHERE match_id = $1 AND match_epoch = $2 AND innings = $3 AND over_number = $4 LIMIT 1`,
+          `SELECT 1 FROM match_overs WHERE match_id = $1 AND match_epoch = $2 AND innings = $3 AND over_number = $4 LIMIT 1`,
           [id, m.match_epoch, innings, over]
         );
         if (ballCheck.rows.length > 0) {
@@ -409,8 +626,8 @@ export async function registerApiRoutes(
   });
 
   app.get("/api/matches/:id/leaderboard", async (req, reply) => {
-    metrics.touchRestPoll();
     const { id } = req.params as { id: string };
+    metrics.touchRestPoll(id);
     const matchRes = await db.query<{ match_epoch: number }>(`SELECT match_epoch FROM matches WHERE id = $1`, [id]);
     if (matchRes.rows.length === 0) {
       return reply.code(404).send({ error: "MATCH_NOT_FOUND", message: "Match not found" });
@@ -501,8 +718,8 @@ export async function registerApiRoutes(
   });
 
   app.get("/api/matches/:id/chat", async (req, reply) => {
-    metrics.touchRestPoll();
     const { id } = req.params as { id: string };
+    metrics.touchRestPoll(id);
     const q = req.query as { limit?: string };
     const limit = Math.min(100, Math.max(1, Number(q.limit ?? 50) || 50));
 
@@ -555,16 +772,35 @@ export async function registerApiRoutes(
     return { messages };
   });
 
+  app.delete("/api/matches/:id/chat/:messageId", { preHandler: requireAdmin }, async (req, reply) => {
+    const { id, messageId } = req.params as { id: string; messageId: string };
+    const del = await db.query(`DELETE FROM chat_messages WHERE match_id = $1 AND id = $2 RETURNING id`, [id, messageId]);
+    if (del.rows.length === 0) {
+      return reply.code(404).send({ error: "MESSAGE_NOT_FOUND", message: "Chat message not found" });
+    }
+    await redis.hydrateChatCache(id, []);
+    await redis.publish(`krikbuzz:match:${id}:events`, JSON.stringify({ type: "chat_deleted", matchId: id, messageId }));
+    return { ok: true, deletedId: messageId };
+  });
+
+  app.delete("/api/matches/:id/chat", { preHandler: requireAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    await db.query(`DELETE FROM chat_messages WHERE match_id = $1`, [id]);
+    await redis.hydrateChatCache(id, []);
+    await redis.publish(`krikbuzz:match:${id}:events`, JSON.stringify({ type: "chat_deleted", matchId: id }));
+    return { ok: true };
+  });
+
   // 6. Ask the Match
   app.post("/api/matches/:id/ask", async (req, reply) => {
-    metrics.touchRestPoll();
+    const { id } = req.params as { id: string };
+    metrics.touchRestPoll(id);
     const env = getEnv();
     if (env.REQUIRE_AUTH_FOR_ASK) {
       await requireAuth(req, reply);
       if (reply.sent) return;
     }
 
-    const { id } = req.params as { id: string };
     const actor = (req.user as JwtUser | undefined)?.id ?? req.ip;
     const minCap = env.DEMO_MODE === "private" ? 5 : 15;
     const hrCap = env.DEMO_MODE === "private" ? 20 : 60;
@@ -613,7 +849,15 @@ export async function registerApiRoutes(
       return reply.code(404).send({ error: "MATCH_NOT_FOUND", message: "Match not found" });
     }
 
-    const { action, intervalMs, forceEvent } = parsed.data;
+    const { action, intervalMs, forceEvent, autoSim } = parsed.data;
+    if (typeof autoSim === "boolean") {
+      await db.query(`UPDATE matches SET auto_sim = $2, updated_at = NOW() WHERE id = $1`, [id, autoSim]);
+      await redis.delCache("krikbuzz:cache:matches");
+    }
+    if (action === "undo_ball") {
+      const scorecard = await undoLastBall(db, redis, id);
+      return { ok: true, action: "undo_ball", scorecard };
+    }
     if (action === "pause") {
       simulator.setPaused(true);
       return { ok: true, action: "pause" };

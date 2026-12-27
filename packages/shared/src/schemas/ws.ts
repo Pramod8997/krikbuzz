@@ -20,6 +20,9 @@ export type WsServerEvent =
     }
   | { type: "replay_complete"; matchEpoch: number; lastSeq: number; replayedCount: number }
   | { type: "chat"; message: ChatMessagePayload }
+  | { type: "chat_deleted"; matchId: string; messageId?: string }
+  | { type: "match_updated"; matchId: string; status: string; autoSim: boolean }
+  | { type: "match_deleted"; matchId: string }
   | {
       type: "leaderboard_update";
       overScored: number;

@@ -30,11 +30,13 @@ const RawEnvSchema = z
       z.string().default("dev-secret-change-in-production-min-32-chars")
     ),
     ADMIN_SEED_PASSWORD: z.preprocess(emptyToUndefined, z.string().default("Admin@1234")),
+    ADMIN_USERNAME: optStr(),
+    GOOGLE_CLIENT_ID: optStr(),
     DEMO_MODE: z.preprocess(emptyToUndefined, z.enum(["evaluation", "private"]).default("evaluation")),
     REQUIRE_AUTH_FOR_ASK: optStr(),
     DEMO_INVITE_CODE: optStr(),
-    LLM_MODE: z.preprocess(emptyToUndefined, z.enum(["full", "ask_only", "deterministic_only"]).default("full")),
-    AI_COMMENTARY_MODE: z.preprocess(emptyToUndefined, z.enum(["off", "events_only", "all"]).default("events_only")),
+    LLM_MODE: z.preprocess(emptyToUndefined, z.enum(["full", "ask_only", "deterministic_only"]).default("ask_only")),
+    AI_COMMENTARY_MODE: z.preprocess(emptyToUndefined, z.enum(["off", "events_only", "all"]).default("off")),
     GEMINI_API_KEY: optStr(),
     GEMINI_FAST_MODEL: z.preprocess(emptyToUndefined, z.string().default("gemini-3.5-flash-lite")),
     GEMINI_QA_MODEL: z.preprocess(emptyToUndefined, z.string().default("gemini-3.5-flash-lite")),
@@ -83,6 +85,8 @@ export interface EnvConfig {
   REDIS_URL: string;
   JWT_SECRET: string;
   ADMIN_SEED_PASSWORD: string;
+  ADMIN_USERNAME?: string;
+  GOOGLE_CLIENT_ID?: string;
   DEMO_MODE: "evaluation" | "private";
   REQUIRE_AUTH_FOR_ASK: boolean;
   DEMO_INVITE_CODE?: string;

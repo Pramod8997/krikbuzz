@@ -1,9 +1,8 @@
 import type { FastifyInstance } from "fastify";
-import { DEFAULT_DEMO_CONFIG, reduceMatchState, type BallEvent, type MatchScorecard } from "@krikbuzz/shared";
+import { reduceMatchState, type BallEvent, type MatchConfig, type MatchScorecard } from "@krikbuzz/shared";
 import type { Database } from "../db.ts";
 import { singleFlight, type RedisBus } from "../redis.ts";
-import { getLeaderboard } from "../simulator/demoSimulator.ts";
-import { rowToBallEvent } from "../ai/services.ts";
+import { getLeaderboard, loadMatchBalls, rowToMatchConfig } from "../simulator/demoSimulator.ts";
 import { getEnv } from "../config/env.ts";
 import { metrics } from "../metrics.ts";
 
@@ -53,9 +52,10 @@ export async function registerWebSocketHub(
     if (cachedUntil && cachedUntil > now) return true;
     const res = await db.query(`SELECT 1 FROM matches WHERE id = $1 LIMIT 1`, [matchId]);
     if (res.rows.length > 0) {
-      knownMatches.set(matchId, now + 10_000);
+      knownMatches.set(matchId, now + 1000);
       return true;
     }
+    knownMatches.delete(matchId);
     return false;
   }
 
@@ -281,8 +281,21 @@ export async function registerWebSocketHub(
       await ensureSubscribed(matchId);
 
       try {
-        const matchRes = await db.query<{ match_epoch: number; last_seq: number; state_json: MatchScorecard }>(
-          `SELECT match_epoch, last_seq, state_json FROM matches WHERE id = $1`,
+        const matchRes = await db.query<{
+          id: string;
+          title: string;
+          team_a: string;
+          team_b: string;
+          team_a_short: string;
+          team_b_short: string;
+          format_overs: number;
+          config_json: Partial<MatchConfig> | null;
+          match_epoch: number;
+          last_seq: number;
+          state_json: MatchScorecard;
+        }>(
+          `SELECT id, title, team_a, team_b, team_a_short, team_b_short, format_overs, config_json, match_epoch, last_seq, state_json
+           FROM matches WHERE id = $1`,
           [matchId]
         );
         if (matchRes.rows.length === 0) {
@@ -290,9 +303,11 @@ export async function registerWebSocketHub(
           return;
         }
 
-        const currentEpoch = Number(matchRes.rows[0].match_epoch);
-        const currentLastSeq = Number(matchRes.rows[0].last_seq);
-        let scorecard = matchRes.rows[0].state_json;
+        const mRow = matchRes.rows[0];
+        const config = rowToMatchConfig(mRow);
+        const currentEpoch = Number(mRow.match_epoch);
+        const currentLastSeq = Number(mRow.last_seq);
+        let scorecard = mRow.state_json;
 
         if (
           (requestedEpoch !== undefined && Number.isInteger(requestedEpoch) && requestedEpoch !== currentEpoch) ||
@@ -313,11 +328,7 @@ export async function registerWebSocketHub(
           metrics.incWsReplay("redis");
         } else {
           allBalls = await singleFlight(`balls:${matchId}:${currentEpoch}`, async () => {
-            const ballRows = await db.query<Record<string, unknown>>(
-              `SELECT * FROM balls WHERE match_id = $1 AND match_epoch = $2 ORDER BY seq ASC`,
-              [matchId, currentEpoch]
-            );
-            const mapped = ballRows.rows.map(rowToBallEvent);
+            const mapped = await loadMatchBalls(db, matchId, currentEpoch);
             if (mapped.length > 0) {
               await redis.hydrateBallRingBuffer(matchId, currentEpoch, mapped);
             }
@@ -328,7 +339,7 @@ export async function registerWebSocketHub(
         }
 
         if (!scorecard?.innings1) {
-          scorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, allBalls ?? toReplay);
+          scorecard = reduceMatchState(config, allBalls ?? toReplay);
         }
 
         if (socket.readyState !== 1) return;
@@ -354,13 +365,8 @@ export async function registerWebSocketHub(
             allBalls?.find((b) => b.seq === since) ??
             null;
           if (!sinceBall) {
-            const singleRes = await db.query<Record<string, unknown>>(
-              `SELECT * FROM balls WHERE match_id = $1 AND match_epoch = $2 AND seq = $3 LIMIT 1`,
-              [matchId, currentEpoch, since]
-            );
-            if (singleRes.rows.length > 0) {
-              sinceBall = rowToBallEvent(singleRes.rows[0]);
-            }
+            const loaded = await loadMatchBalls(db, matchId, currentEpoch);
+            sinceBall = loaded.find((b) => b.seq === since) ?? null;
           }
           if (sinceBall && sinceBall.commentarySource === "ai") {
             socket.send(

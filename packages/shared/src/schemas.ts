@@ -26,8 +26,44 @@ export const SignupSchema = z.object({
 });
 
 export const LoginSchema = z.object({
-  email: z.string().trim().toLowerCase().email(),
+  email: z.string().trim().min(1).max(120),
   password: z.string().min(1).max(72),
+});
+
+export const GoogleAuthSchema = z.object({
+  idToken: z.string().min(10).max(4096),
+});
+
+export const CreateMatchSchema = z.object({
+  id: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z0-9_-]{2,32}$/)
+    .optional(),
+  title: z.string().trim().min(3).max(120),
+  teamA: z.string().trim().min(2).max(40),
+  teamB: z.string().trim().min(2).max(40),
+  teamAShort: z.string().trim().min(2).max(5).transform((s) => s.toUpperCase()),
+  teamBShort: z.string().trim().min(2).max(5).transform((s) => s.toUpperCase()),
+  formatOvers: z.number().int().min(1).max(20).default(5),
+  status: z.enum(["scheduled", "live"]).default("live"),
+  autoSim: z.boolean().default(true),
+  teamAPlayers: z.array(z.string().trim().min(1).max(40)).min(2).max(11).optional(),
+  teamBPlayers: z.array(z.string().trim().min(1).max(40)).min(2).max(11).optional(),
+  teamABowlers: z.array(z.string().trim().min(1).max(40)).min(1).max(11).optional(),
+  teamBBowlers: z.array(z.string().trim().min(1).max(40)).min(1).max(11).optional(),
+});
+
+export const UpdateMatchSchema = z.object({
+  title: z.string().trim().min(3).max(120).optional(),
+  teamA: z.string().trim().min(2).max(40).optional(),
+  teamB: z.string().trim().min(2).max(40).optional(),
+  teamAShort: z.string().trim().min(2).max(5).transform((s) => s.toUpperCase()).optional(),
+  teamBShort: z.string().trim().min(2).max(5).transform((s) => s.toUpperCase()).optional(),
+  formatOvers: z.number().int().min(1).max(20).optional(),
+  status: z.enum(["scheduled", "live", "innings_break", "completed"]).optional(),
+  autoSim: z.boolean().optional(),
 });
 
 export const PredictionInputSchema = z.object({
@@ -46,9 +82,10 @@ export const AskInputSchema = z.object({
 
 export const SimulateInputSchema = z
   .object({
-    action: z.enum(["step", "pause", "resume", "reset", "set_speed"]).optional(),
+    action: z.enum(["step", "pause", "resume", "reset", "set_speed", "undo_ball"]).optional(),
     intervalMs: z.number().int().min(300).max(60000).optional(),
-    forceEvent: z.enum(["four", "six", "wicket", "wide", "no_ball"]).nullable().optional(),
+    forceEvent: z.enum(["zero", "one", "two", "three", "four", "six", "wicket", "wide", "no_ball"]).nullable().optional(),
+    autoSim: z.boolean().optional(),
   })
   .optional()
   .default({});
@@ -241,6 +278,23 @@ export interface AskResponse {
   grounded: boolean;
   refused: boolean;
   evidence: AskEvidence[];
+}
+
+export interface MatchSummaryItem {
+  id: string;
+  title: string;
+  teamA: string;
+  teamB: string;
+  teamAShort: string;
+  teamBShort: string;
+  formatOvers: number;
+  status: MatchScorecard["status"];
+  matchEpoch: number;
+  lastSeq: number;
+  currentInnings: number;
+  autoSim: boolean;
+  config: MatchConfig;
+  scorecard: MatchScorecard;
 }
 
 export interface InningsSummaryPayload {

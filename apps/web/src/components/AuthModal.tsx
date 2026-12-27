@@ -52,7 +52,7 @@ export function AuthModal({ onClose }: { onClose: () => void }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
@@ -60,18 +60,45 @@ export function AuthModal({ onClose }: { onClose: () => void }) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-sm rounded-2xl border border-border-hairline bg-bg-surface p-5 shadow-2xl">
+      <div className="w-full max-w-sm rounded-3xl border border-border-hairline bg-bg-surface p-5 shadow-2xl">
         <div className="flex items-center justify-between">
           <h2 id="auth-modal-title" className="text-lg font-semibold text-text-primary">
-            {mode === "login" ? "Sign in to Krikbuzz" : "Create fan account"}
+            {mode === "login" ? "Sign in to Krikbuzz Live" : "Create fan account"}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg text-text-secondary hover:bg-bg-elevated hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent-four"
+            className="inline-flex min-h-10 min-w-10 items-center justify-center rounded-full text-text-secondary hover:bg-bg-elevated hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent-four"
             aria-label="Close sign in dialog"
           >
             <X size={18} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="mt-3 grid grid-cols-2 gap-1 rounded-xl border border-border-hairline bg-bg-canvas p-1">
+          <button
+            type="button"
+            onClick={() => {
+              setMode("login");
+              setError(null);
+            }}
+            className={`min-h-8 rounded-lg text-xs font-semibold transition ${
+              mode === "login" ? "bg-bg-elevated text-text-primary" : "text-text-muted hover:text-text-primary"
+            }`}
+          >
+            Sign In
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode("signup");
+              setError(null);
+            }}
+            className={`min-h-8 rounded-lg text-xs font-semibold transition ${
+              mode === "signup" ? "bg-bg-elevated text-text-primary" : "text-text-muted hover:text-text-primary"
+            }`}
+          >
+            Sign Up
           </button>
         </div>
 
@@ -95,15 +122,16 @@ export function AuthModal({ onClose }: { onClose: () => void }) {
 
           <div>
             <label className="block text-xs font-medium text-text-secondary" htmlFor="auth-email">
-              Email
+              {mode === "login" ? "Email or Admin ID" : "Email"}
             </label>
             <input
               id="auth-email"
-              type="email"
+              type={mode === "login" ? "text" : "email"}
               required
+              autoComplete="username"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="fan@krikbuzz.live"
+              placeholder={mode === "login" ? "fan@krikbuzz.live or Admin ID" : "fan@krikbuzz.live"}
               className="mt-1 w-full rounded-xl border border-border-hairline bg-bg-canvas px-3 py-2.5 text-sm text-text-primary focus:border-accent-four focus:outline-none"
             />
           </div>
@@ -117,6 +145,7 @@ export function AuthModal({ onClose }: { onClose: () => void }) {
               type="password"
               required
               minLength={6}
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Minimum 6 characters"
@@ -139,22 +168,30 @@ export function AuthModal({ onClose }: { onClose: () => void }) {
           </button>
         </form>
 
-        <div className="mt-3 flex gap-2">
+        <div className="my-3 flex items-center gap-2 text-[11px] text-text-muted">
+          <span className="h-px flex-1 bg-border-hairline" />
+          <span>or</span>
+          <span className="h-px flex-1 bg-border-hairline" />
+        </div>
+
+        <div className="space-y-2">
+          <button
+            type="button"
+            disabled
+            title="Google Sign-In coming soon"
+            className="flex min-h-10 w-full cursor-not-allowed items-center justify-center gap-2 rounded-xl border border-border-hairline bg-bg-elevated/60 px-3 py-2 text-xs font-medium text-text-secondary opacity-70"
+          >
+            <span className="font-bold text-accent-four">G</span>
+            <span>Continue with Google (Coming Soon)</span>
+          </button>
+
           <button
             type="button"
             disabled={loading}
             onClick={() => void submitAuth("/api/auth/login", { email: "fan@krikbuzz.live", password: "Fan@1234" })}
-            className="min-h-10 flex-1 rounded-xl border border-border-hairline bg-bg-elevated px-2 py-2 text-xs font-medium text-text-primary hover:border-accent-four/40"
+            className="min-h-10 w-full rounded-xl border border-border-hairline bg-bg-elevated px-3 py-2 text-xs font-medium text-text-primary transition hover:border-accent-four/40"
           >
             Demo Fan
-          </button>
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void submitAuth("/api/auth/login", { email: "admin@krikbuzz.live", password: "Admin@1234" })}
-            className="min-h-10 flex-1 rounded-xl border border-border-hairline bg-bg-elevated px-2 py-2 text-xs font-medium text-text-primary hover:border-accent-four/40"
-          >
-            Demo Admin
           </button>
         </div>
 

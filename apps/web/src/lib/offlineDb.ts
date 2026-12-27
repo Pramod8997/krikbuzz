@@ -1,11 +1,9 @@
 import type { BallEvent, InningsSummaryPayload, LeaderboardEntry } from "@krikbuzz/shared";
 
 const DB_NAME = "krikbuzz-offline-db";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const SNAPSHOT_STORE = "snapshot";
 const PRIVATE_STORE = "private_state";
-const SNAPSHOT_KEY = "demo";
-const PRIVATE_KEY = "auth_predictions";
 
 export interface OfflineSnapshot {
   matchId: string;
@@ -19,6 +17,7 @@ export interface OfflineSnapshot {
 
 export interface PrivateUserSnapshot {
   userId: string;
+  matchId: string;
   matchEpoch: number;
   predictions: Array<{
     id: string;
@@ -53,19 +52,18 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
-export async function loadOfflineSnapshot(): Promise<OfflineSnapshot | null> {
+export async function loadOfflineSnapshot(matchId = "demo"): Promise<OfflineSnapshot | null> {
   try {
     const db = await openDb();
     return await new Promise((resolve) => {
       const tx = db.transaction(SNAPSHOT_STORE, "readonly");
-      const req = tx.objectStore(SNAPSHOT_STORE).get(SNAPSHOT_KEY);
+      const req = tx.objectStore(SNAPSHOT_STORE).get(`snapshot:${matchId}`);
       req.onsuccess = () => {
         const snap = (req.result as OfflineSnapshot | undefined) ?? null;
         if (!snap) {
           resolve(null);
           return;
         }
-        // Keep only balls belonging to the snapshot's active epoch
         resolve({
           ...snap,
           balls: snap.balls.filter((b) => b.matchEpoch === snap.matchEpoch),
@@ -87,9 +85,7 @@ export async function saveOfflineSnapshot(snapshot: OfflineSnapshot): Promise<vo
     };
     await new Promise<void>((resolve) => {
       const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      const store = tx.objectStore(SNAPSHOT_STORE);
-      store.put(pruned, SNAPSHOT_KEY);
-      // Prune stale private prediction cache if epoch changed
+      tx.objectStore(SNAPSHOT_STORE).put(pruned, `snapshot:${snapshot.matchId}`);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });
@@ -98,15 +94,19 @@ export async function saveOfflineSnapshot(snapshot: OfflineSnapshot): Promise<vo
   }
 }
 
-export async function loadPrivateState(userId: string, matchEpoch: number): Promise<PrivateUserSnapshot | null> {
+export async function loadPrivateState(
+  userId: string,
+  matchEpoch: number,
+  matchId = "demo"
+): Promise<PrivateUserSnapshot | null> {
   try {
     const db = await openDb();
     return await new Promise((resolve) => {
       const tx = db.transaction(PRIVATE_STORE, "readonly");
-      const req = tx.objectStore(PRIVATE_STORE).get(PRIVATE_KEY);
+      const req = tx.objectStore(PRIVATE_STORE).get(`private:${matchId}:${userId}`);
       req.onsuccess = () => {
         const data = (req.result as PrivateUserSnapshot | undefined) ?? null;
-        if (!data || data.userId !== userId || data.matchEpoch !== matchEpoch) {
+        if (!data || data.userId !== userId || data.matchId !== matchId || data.matchEpoch !== matchEpoch) {
           resolve(null);
           return;
         }
@@ -124,12 +124,12 @@ export async function savePrivateState(data: PrivateUserSnapshot): Promise<void>
     const db = await openDb();
     await new Promise<void>((resolve) => {
       const tx = db.transaction(PRIVATE_STORE, "readwrite");
-      tx.objectStore(PRIVATE_STORE).put(data, PRIVATE_KEY);
+      tx.objectStore(PRIVATE_STORE).put(data, `private:${data.matchId}:${data.userId}`);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });
   } catch {
-    // Graceful no-op when storage is denied
+    // Graceful no-op
   }
 }
 
@@ -143,6 +143,6 @@ export async function clearPrivateState(): Promise<void> {
       tx.onerror = () => resolve();
     });
   } catch {
-    // Graceful no-op when storage is denied
+    // Graceful no-op
   }
 }

@@ -12,7 +12,74 @@ import type {
   WicketType,
 } from "../schemas.ts";
 
-export const DEFAULT_DEMO_CONFIG: MatchConfig = {
+const KNOWN_SQUADS: Record<string, { batters: string[]; bowlers: string[] }> = {
+  IND: {
+    batters: ["R. Sharma", "Y. Jaiswal", "V. Kohli", "S. Yadav", "R. Pant", "H. Pandya", "R. Jadeja", "A. Patel", "K. Yadav", "J. Bumrah", "A. Singh"],
+    bowlers: ["J. Bumrah", "A. Singh", "H. Pandya", "K. Yadav", "A. Patel"],
+  },
+  AUS: {
+    batters: ["T. Head", "M. Marsh", "S. Smith", "G. Maxwell", "M. Stoinis", "T. David", "J. Inglis", "P. Cummins", "M. Starc", "A. Zampa", "J. Hazlewood"],
+    bowlers: ["M. Starc", "J. Hazlewood", "P. Cummins", "A. Zampa", "G. Maxwell"],
+  },
+  ENG: {
+    batters: ["P. Salt", "J. Buttler", "W. Jacks", "H. Brook", "L. Livingstone", "J. Bethell", "S. Curran", "J. Archer", "M. Wood", "A. Rashid", "R. Topley"],
+    bowlers: ["J. Archer", "M. Wood", "S. Curran", "A. Rashid", "R. Topley"],
+  },
+  NZ: {
+    batters: ["F. Allen", "D. Conway", "K. Williamson", "R. Ravindra", "D. Mitchell", "G. Phillips", "M. Santner", "T. Southee", "T. Boult", "L. Ferguson", "M. Henry"],
+    bowlers: ["T. Boult", "L. Ferguson", "M. Henry", "T. Southee", "M. Santner"],
+  },
+  SA: {
+    batters: ["Q. de Kock", "R. Hendricks", "A. Markram", "H. Klaasen", "D. Miller", "T. Stubbs", "M. Jansen", "K. Maharaj", "K. Rabada", "A. Nortje", "T. Shamsi"],
+    bowlers: ["K. Rabada", "A. Nortje", "M. Jansen", "K. Maharaj", "T. Shamsi"],
+  },
+  PAK: {
+    batters: ["S. Ayub", "M. Rizwan", "B. Azam", "F. Zaman", "U. Khan", "I. Ahmed", "S. Khan", "I. Wasim", "S. Afridi", "N. Shah", "H. Rauf"],
+    bowlers: ["S. Afridi", "N. Shah", "H. Rauf", "S. Khan", "I. Wasim"],
+  },
+};
+
+export function defaultSquadForTeam(shortCode: string): { batters: string[]; bowlers: string[] } {
+  const key = shortCode.trim().toUpperCase();
+  if (KNOWN_SQUADS[key]) return KNOWN_SQUADS[key];
+  const batters = Array.from({ length: 11 }, (_, i) => `${key} Batter ${i + 1}`);
+  const bowlers = [batters[10], batters[9], batters[8], batters[7], batters[6]];
+  return { batters, bowlers };
+}
+
+export function buildMatchConfig(input: {
+  id: string;
+  title: string;
+  teamA: string;
+  teamB: string;
+  teamAShort: string;
+  teamBShort: string;
+  formatOvers: number;
+  teamAPlayers?: string[];
+  teamBPlayers?: string[];
+  teamABowlers?: string[];
+  teamBBowlers?: string[];
+}): MatchConfig {
+  const sqA = defaultSquadForTeam(input.teamAShort);
+  const sqB = defaultSquadForTeam(input.teamBShort);
+  const teamAPlayers = input.teamAPlayers && input.teamAPlayers.length >= 2 ? input.teamAPlayers : sqA.batters;
+  const teamBPlayers = input.teamBPlayers && input.teamBPlayers.length >= 2 ? input.teamBPlayers : sqB.batters;
+  return {
+    id: input.id,
+    title: input.title,
+    teamA: input.teamA,
+    teamB: input.teamB,
+    teamAShort: input.teamAShort,
+    teamBShort: input.teamBShort,
+    formatOvers: input.formatOvers,
+    teamAPlayers,
+    teamBPlayers,
+    teamABowlers: input.teamABowlers && input.teamABowlers.length >= 1 ? input.teamABowlers : sqA.bowlers,
+    teamBBowlers: input.teamBBowlers && input.teamBBowlers.length >= 1 ? input.teamBBowlers : sqB.bowlers,
+  };
+}
+
+export const DEFAULT_DEMO_CONFIG: MatchConfig = buildMatchConfig({
   id: "demo",
   title: "India vs Australia — Krikbuzz T5 Live",
   teamA: "India",
@@ -20,35 +87,7 @@ export const DEFAULT_DEMO_CONFIG: MatchConfig = {
   teamAShort: "IND",
   teamBShort: "AUS",
   formatOvers: 5,
-  teamAPlayers: [
-    "R. Sharma",
-    "Y. Jaiswal",
-    "V. Kohli",
-    "S. Yadav",
-    "R. Pant",
-    "H. Pandya",
-    "R. Jadeja",
-    "A. Patel",
-    "K. Yadav",
-    "J. Bumrah",
-    "A. Singh",
-  ],
-  teamBPlayers: [
-    "T. Head",
-    "M. Marsh",
-    "S. Smith",
-    "G. Maxwell",
-    "M. Stoinis",
-    "T. David",
-    "J. Inglis",
-    "P. Cummins",
-    "M. Starc",
-    "A. Zampa",
-    "J. Hazlewood",
-  ],
-  teamABowlers: ["J. Bumrah", "A. Singh", "H. Pandya", "K. Yadav", "A. Patel"],
-  teamBBowlers: ["M. Starc", "J. Hazlewood", "P. Cummins", "A. Zampa", "G. Maxwell"],
-};
+});
 
 export function formatOvers(legalBalls: number): string {
   return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
@@ -88,7 +127,12 @@ export function formatBallLabel(ball: Pick<BallEvent, "extraType" | "extraRuns" 
   return String(ball.runsOffBat);
 }
 
+function pickVariant(options: string[], seed: number): string {
+  return options[Math.abs(seed) % options.length];
+}
+
 export function buildDeterministicCommentary(ball: {
+  seq?: number;
   striker: string;
   bowler: string;
   runsOffBat: number;
@@ -98,39 +142,155 @@ export function buildDeterministicCommentary(ball: {
   isWicket: boolean;
   wicketType: WicketType | null;
   dismissedBatter: string | null;
+  fielderName?: string | null;
   shotZone?: string | null;
+  deliverySpeedKph?: number | null;
   score: { runs: number; wickets: number; overs: string };
   battingShort: string;
 }): string {
+  const seed = (ball.seq ?? 0) * 7 + ball.score.runs * 3 + ball.score.wickets;
   const scoreStr = `${ball.battingShort} ${ball.score.runs}/${ball.score.wickets} (${ball.score.overs})`;
+  const zone = ball.shotZone || "deep";
+  const paceStr = ball.deliverySpeedKph ? ` at ${ball.deliverySpeedKph.toFixed(1)} kph` : "";
+
   if (ball.isWicket) {
     const out = ball.dismissedBatter ?? ball.striker;
-    return `WICKET! ${out} is out (${ball.wicketType ?? "out"}) off ${ball.bowler}. ${scoreStr}.`;
+    const fielder = ball.fielderName ?? "sub";
+    if (ball.wicketType === "caught") {
+      return `${pickVariant(
+        [
+          `OUT! ${out} holes out to ${fielder} off ${ball.bowler}!`,
+          `WICKET! ${out} edges ${ball.bowler} and ${fielder} holds a sharp catch!`,
+          `CAUGHT! ${ball.bowler} strikes as ${out} mistimes straight to ${fielder}!`,
+          `GONE! Big breakthrough for ${ball.bowler} — ${out} caught cleanly by ${fielder}!`,
+        ],
+        seed
+      )} ${scoreStr}.`;
+    }
+    if (ball.wicketType === "bowled") {
+      return `${pickVariant(
+        [
+          `BOWLED HIM! ${ball.bowler} crashes into the stumps to dismiss ${out}!`,
+          `CLEAN BOWLED! ${out} is beaten all ends up by ${ball.bowler}${paceStr}!`,
+          `TIMBER! ${ball.bowler} rattles ${out}'s timber!`,
+        ],
+        seed
+      )} ${scoreStr}.`;
+    }
+    if (ball.wicketType === "lbw") {
+      return `${pickVariant(
+        [
+          `LBW! Plumb in front — ${ball.bowler} traps ${out} right in line with the stumps!`,
+          `UP GOES THE FINGER! ${ball.bowler} beats ${out} on the pad for an LBW!`,
+        ],
+        seed
+      )} ${scoreStr}.`;
+    }
+    if (ball.wicketType === "run_out") {
+      return `${pickVariant(
+        [
+          `RUN OUT! Brilliant direct hit from ${fielder} catches ${out} short of the crease!`,
+          `MIX-UP! ${out} is stranded mid-pitch and ${fielder} finishes the run out!`,
+        ],
+        seed
+      )} ${scoreStr}.`;
+    }
+    return `WICKET! ${out} is dismissed (${ball.wicketType ?? "out"}) off ${ball.bowler}. ${scoreStr}.`;
   }
+
   if (ball.extraType === "wide") {
-    return `Wide ball from ${ball.bowler}, ${ball.extraRuns} extra run${ball.extraRuns > 1 ? "s" : ""}. ${scoreStr}.`;
+    return `${pickVariant(
+      [
+        `Wide ball down leg from ${ball.bowler}, ${ball.extraRuns} extra added.`,
+        `Straying outside off — called wide against ${ball.bowler}.`,
+        `Bonus run! ${ball.bowler} pushes one too wide past the tramline.`,
+      ],
+      seed
+    )} ${scoreStr}.`;
   }
+
   if (ball.extraType === "no_ball") {
     return ball.runsOffBat > 0
-      ? `No-ball! ${ball.striker} hits ${ball.bowler} for ${ball.runsOffBat} — free hit coming up! ${scoreStr}.`
-      : `No-ball overstepped by ${ball.bowler} — free hit next! ${scoreStr}.`;
+      ? `NO-BALL! ${ball.bowler} oversteps and ${ball.striker} hammers ${ball.runsOffBat} off it — free hit coming next! ${scoreStr}.`
+      : `${pickVariant(
+          [
+            `No-ball! ${ball.bowler} oversteps the popping crease — free hit coming up!`,
+            `Sirens sound! Overstepped by ${ball.bowler}, free hit next delivery!`,
+          ],
+          seed
+        )} ${scoreStr}.`;
   }
+
   if (ball.extraType === "bye" || ball.extraType === "leg_bye") {
     const kind = ball.extraType === "bye" ? "byes" : "leg-byes";
-    return `${ball.extraRuns} ${kind} off ${ball.bowler}. ${scoreStr}.`;
+    return `${ball.extraRuns} ${kind} off ${ball.bowler} as batters pinch quick ground. ${scoreStr}.`;
   }
+
   if (ball.runsOffBat === 6) {
-    const zone = ball.shotZone ? ` over ${ball.shotZone}` : "";
-    return `SIX! ${ball.striker} launches ${ball.bowler}${zone} into the stands! ${scoreStr}.`;
+    return `${pickVariant(
+      [
+        `MAXIMUM! ${ball.striker} launches ${ball.bowler} deep over ${zone} into the second tier!`,
+        `SIX! Clean swing of the blade — ${ball.striker} deposits ${ball.bowler} into the ${zone} stands!`,
+        `BOOM! ${ball.striker} picks the length early and dispatches ${ball.bowler} over ${zone} for SIX!`,
+        `HUGE HIT! Out of the screws from ${ball.striker}, sailing effortlessly over ${zone}!`,
+        `INTO THE CROWD! ${ball.striker} punishes ${ball.bowler} with a towering six over ${zone}!`,
+        `COLOSSAL! ${ball.striker} muscles ${ball.bowler}${paceStr} miles over ${zone} for six!`,
+      ],
+      seed
+    )} ${scoreStr}.`;
   }
+
   if (ball.runsOffBat === 4) {
-    const zone = ball.shotZone ? ` through ${ball.shotZone}` : "";
-    return `FOUR! ${ball.striker} strokes ${ball.bowler}${zone} to the boundary. ${scoreStr}.`;
+    return `${pickVariant(
+      [
+        `FOUR! ${ball.striker} threads ${ball.bowler} cleanly through ${zone} to the fence.`,
+        `CRACKING SHOT! Timed beautifully through ${zone} off ${ball.bowler} for four.`,
+        `BOUNDARY! ${ball.striker} punches ${ball.bowler} past the infield at ${zone} for four.`,
+        `PIERCED THE GAP! ${ball.striker} drives ${ball.bowler} sweetly through ${zone} for four!`,
+        `RACE TO THE ROPE! Precision placement from ${ball.striker} through ${zone}.`,
+        `CLASSY FOUR! ${ball.striker} leans into ${ball.bowler}${paceStr} and finds the ${zone} rope.`,
+      ],
+      seed
+    )} ${scoreStr}.`;
   }
+
   if (ball.runsOffBat === 0) {
-    return `Dot ball, tight line from ${ball.bowler} to ${ball.striker}. ${scoreStr}.`;
+    return `${pickVariant(
+      [
+        `Dot ball — tight line on fourth stump from ${ball.bowler}${paceStr}.`,
+        `No run! ${ball.striker} defends solidly off the front foot against ${ball.bowler}.`,
+        `Swing and a miss! Tidy delivery from ${ball.bowler} beats the outside edge.`,
+        `Respected! ${ball.striker} taps ${ball.bowler} straight back to the fielder cleanly.`,
+        `Good pressure from ${ball.bowler}${paceStr}, keeping ${ball.striker} quiet.`,
+        `Skids through sharply — ${ball.striker} leaves it alone for a dot.`,
+      ],
+      seed
+    )} ${scoreStr}.`;
   }
-  return `${ball.striker} works ${ball.bowler} for ${ball.runsOffBat} run${ball.runsOffBat > 1 ? "s" : ""}. ${scoreStr}.`;
+
+  if (ball.runsOffBat === 1) {
+    return `${pickVariant(
+      [
+        `${ball.striker} nudges ${ball.bowler} into ${zone} and steals a sharp single.`,
+        `Turned gently towards ${zone} by ${ball.striker} to rotate strike.`,
+        `Quick call and crisp sprint! ${ball.striker} tucks ${ball.bowler} for 1 run.`,
+        `Smart cricket from ${ball.striker}, placing ${ball.bowler} into the ${zone} gap for 1.`,
+        `Worked smoothly off the pads into ${zone} for a comfortable single.`,
+        `Driven firmly to ${zone}; just one run as the sweeper cuts it off.`,
+      ],
+      seed
+    )} ${scoreStr}.`;
+  }
+
+  return `${pickVariant(
+    [
+      `${ball.striker} threads ${ball.bowler} into deep ${zone} and comes back rapidly for ${ball.runsOffBat}!`,
+      `Good running! Placed into the ${zone} pocket by ${ball.striker} for ${ball.runsOffBat} runs.`,
+      `Whipped through ${zone} off ${ball.bowler}; the pair sprint back for ${ball.runsOffBat} runs.`,
+      `Found space in the ${zone} region — easy ${ball.runsOffBat} runs for ${ball.striker}.`,
+    ],
+    seed
+  )} ${scoreStr}.`;
 }
 
 function createInningsState(

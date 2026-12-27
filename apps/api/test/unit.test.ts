@@ -1,5 +1,6 @@
 import { describe, it } from "vitest";
 import assert from "node:assert/strict";
+import { buildDeterministicCommentary } from "@krikbuzz/shared";
 import { hashPassword, sanitizeText, verifyPassword } from "../src/auth.ts";
 import {
   buildMatchFactSheet,
@@ -14,6 +15,7 @@ import {
 import { computeDeliveryOverPosition } from "../src/simulator/demoSimulator.ts";
 import { validatePushEndpoint } from "../src/push.ts";
 import { parseEnv } from "../src/config/env.ts";
+import { metrics } from "../src/metrics.ts";
 
 describe("API unit checks", () => {
   it("hashes and verifies passwords with per-user salt", async () => {
@@ -146,5 +148,170 @@ describe("API unit checks", () => {
     });
     assert.equal(ok.NODE_ENV, "production");
     assert.equal(ok.MAX_WS_PER_IP, 100);
+  });
+
+  it("produces distinct multi-variant deterministic commentary across consecutive deliveries", () => {
+    const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+
+    const fourLines = [1, 2, 3, 4, 5].map((seq) =>
+      buildDeterministicCommentary({
+        seq,
+        striker: "R. Sharma",
+        bowler: "M. Starc",
+        runsOffBat: 4,
+        extraRuns: 0,
+        extraType: "none",
+        totalRuns: 4,
+        isWicket: false,
+        wicketType: null,
+        dismissedBatter: null,
+        shotZone: "cover",
+        deliverySpeedKph: 141.2,
+        score: { runs: seq * 4, wickets: 0, overs: `0.${seq}` },
+        battingShort: "IND",
+      })
+    );
+    const distinctFour = new Set(fourLines.map((line) => line.replace(/\s+IND\s+\d+\/\d+\s+\(\d+\.\d+\)\.$/, "")));
+    assert.ok(distinctFour.size >= 4, `Expected >=4 distinct four phrasings, got ${distinctFour.size}`);
+
+    const dotLines = [1, 2, 3, 4].map((seq) =>
+      buildDeterministicCommentary({
+        seq,
+        striker: "Y. Jaiswal",
+        bowler: "J. Hazlewood",
+        runsOffBat: 0,
+        extraRuns: 0,
+        extraType: "none",
+        totalRuns: 0,
+        isWicket: false,
+        wicketType: null,
+        dismissedBatter: null,
+        deliverySpeedKph: 138.4,
+        score: { runs: 10, wickets: 0, overs: `0.${seq}` },
+        battingShort: "IND",
+      })
+    );
+    const distinctDots = new Set(dotLines.map((line) => line.replace(/\s+IND\s+\d+\/\d+\s+\(\d+\.\d+\)\.$/, "")));
+    assert.ok(distinctDots.size >= 3, `Expected >=3 distinct dot phrasings, got ${distinctDots.size}`);
+
+    const sixLines = [1, 2, 3, 4].map((seq) =>
+      buildDeterministicCommentary({
+        seq,
+        striker: "V. Kohli",
+        bowler: "A. Zampa",
+        runsOffBat: 6,
+        extraRuns: 0,
+        extraType: "none",
+        totalRuns: 6,
+        isWicket: false,
+        wicketType: null,
+        dismissedBatter: null,
+        shotZone: "long-on",
+        deliverySpeedKph: 87.5,
+        score: { runs: seq * 6, wickets: 0, overs: `1.${seq}` },
+        battingShort: "IND",
+      })
+    );
+    const distinctSixes = new Set(sixLines.map((line) => line.replace(/\s+IND\s+\d+\/\d+\s+\(\d+\.\d+\)\.$/, "")));
+    assert.ok(distinctSixes.size >= 3, `Expected >=3 distinct six phrasings, got ${distinctSixes.size}`);
+
+    for (const line of [...fourLines, ...dotLines, ...sixLines]) {
+      assert.equal(emojiRe.test(line), false, `Unexpected emoji in commentary: ${line}`);
+    }
+  });
+
+  it("answers 'stats' and 'what is bowler's name' cleanly while refusing external trivia", () => {
+    const facts = buildMatchFactSheet([
+      {
+        seq: 1,
+        matchId: "demo",
+        matchEpoch: 1,
+        innings: 1,
+        over: 1,
+        ballInOver: 1,
+        overDisplay: "0.1",
+        isLegal: true,
+        striker: "R. Sharma",
+        nonStriker: "Y. Jaiswal",
+        bowler: "M. Starc",
+        runsOffBat: 4,
+        extraRuns: 0,
+        extraType: "none",
+        totalRuns: 4,
+        isWicket: false,
+        wicketType: null,
+        dismissedBatter: null,
+        commentary: "FOUR!",
+        commentarySource: "fallback",
+        score: { runs: 4, wickets: 0, overs: "0.1", legalBalls: 1, runRate: 24, target: null, reqRunRate: null },
+        createdAt: "2026-12-26T00:00:00.000Z",
+      },
+      {
+        seq: 2,
+        matchId: "demo",
+        matchEpoch: 1,
+        innings: 1,
+        over: 1,
+        ballInOver: 2,
+        overDisplay: "0.2",
+        isLegal: true,
+        striker: "R. Sharma",
+        nonStriker: "Y. Jaiswal",
+        bowler: "M. Starc",
+        runsOffBat: 6,
+        extraRuns: 0,
+        extraType: "none",
+        totalRuns: 6,
+        isWicket: false,
+        wicketType: null,
+        dismissedBatter: null,
+        commentary: "SIX!",
+        commentarySource: "fallback",
+        score: { runs: 10, wickets: 0, overs: "0.2", legalBalls: 2, runRate: 30, target: null, reqRunRate: null },
+        createdAt: "2026-12-26T00:00:03.000Z",
+      },
+    ]);
+
+    const statsRes = deterministicAsk("stats", facts);
+    assert.equal(statsRes.refused, false);
+    assert.equal(statsRes.grounded, true);
+    assert.ok(statsRes.evidence.length > 0);
+    assert.ok(statsRes.answer.includes("10/0"));
+    assert.ok(statsRes.answer.includes("M. Starc"));
+
+    const bowlerNameRes = deterministicAsk("what is bowler's name", facts);
+    assert.equal(bowlerNameRes.refused, false);
+    assert.equal(bowlerNameRes.grounded, true);
+    assert.ok(bowlerNameRes.evidence.length > 0);
+    assert.ok(bowlerNameRes.answer.includes("M. Starc"));
+
+    const triviaRes = deterministicAsk("who is the god of cricket", facts);
+    assert.equal(triviaRes.refused, true);
+    assert.equal(triviaRes.grounded, true);
+    assert.equal(triviaRes.evidence.length, 0);
+  });
+
+  it("isolates per-match simulator demand and active WS metrics", () => {
+    try {
+      metrics.setActiveWs("demo", 1);
+      metrics.setActiveWs("m2", 0);
+      metrics.touchRestPoll("demo");
+
+      assert.equal(metrics.getActiveWsCount("demo"), 1);
+      assert.equal(metrics.getActiveWsCount("m2"), 0);
+      assert.equal(metrics.isSimDemandActive("demo"), true);
+      assert.equal(metrics.isSimDemandActive("m2"), false);
+      assert.equal(metrics.isViewerActive("m2"), false);
+
+      metrics.setActiveWs("m2", 2);
+      assert.equal(metrics.isSimDemandActive("m2"), true);
+
+      metrics.setActiveWs("m2", 0);
+      assert.equal(metrics.isSimDemandActive("m2"), false);
+      assert.equal(metrics.isSimDemandActive("demo"), true);
+    } finally {
+      metrics.setActiveWs("demo", 0);
+      metrics.setActiveWs("m2", 0);
+    }
   });
 });

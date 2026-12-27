@@ -1,5 +1,6 @@
 import {
   buildDeterministicCommentary,
+  buildMatchConfig,
   DEFAULT_DEMO_CONFIG,
   formatOverDisplay,
   formatOvers,
@@ -9,15 +10,90 @@ import {
   type BallEvent,
   type ExtraType,
   type LeaderboardEntry,
+  type MatchConfig,
   type MatchScorecard,
   type WicketType,
 } from "@krikbuzz/shared";
-import type { Database } from "../db.ts";
+import type { Database, Queryable } from "../db.ts";
 import type { RedisBus } from "../redis.ts";
-import { enhanceBallCommentaryAsync, generateInningsSummaryAsync, rowToBallEvent } from "../ai/services.ts";
+import { enhanceBallCommentaryAsync, generateInningsSummaryAsync } from "../ai/services.ts";
 import { sendWicketPushNotifications } from "../push.ts";
 import { getEnv } from "../config/env.ts";
 import { metrics } from "../metrics.ts";
+
+export type SimForceEvent =
+  | "zero"
+  | "one"
+  | "two"
+  | "three"
+  | "four"
+  | "six"
+  | "wicket"
+  | "wide"
+  | "no_ball";
+
+export function rowToMatchConfig(row: {
+  id: string;
+  title: string;
+  team_a: string;
+  team_b: string;
+  team_a_short: string;
+  team_b_short: string;
+  format_overs: number;
+  config_json?: Partial<MatchConfig> | null;
+}): MatchConfig {
+  const cfg = row.config_json;
+  if (cfg && Array.isArray(cfg.teamAPlayers) && Array.isArray(cfg.teamBPlayers)) {
+    return buildMatchConfig({
+      id: row.id,
+      title: row.title,
+      teamA: row.team_a,
+      teamB: row.team_b,
+      teamAShort: row.team_a_short,
+      teamBShort: row.team_b_short,
+      formatOvers: Number(row.format_overs),
+      teamAPlayers: cfg.teamAPlayers,
+      teamBPlayers: cfg.teamBPlayers,
+      teamABowlers: cfg.teamABowlers,
+      teamBBowlers: cfg.teamBBowlers,
+    });
+  }
+  if (row.id === "demo") {
+    return {
+      ...DEFAULT_DEMO_CONFIG,
+      title: row.title || DEFAULT_DEMO_CONFIG.title,
+      teamA: row.team_a || DEFAULT_DEMO_CONFIG.teamA,
+      teamB: row.team_b || DEFAULT_DEMO_CONFIG.teamB,
+      teamAShort: row.team_a_short || DEFAULT_DEMO_CONFIG.teamAShort,
+      teamBShort: row.team_b_short || DEFAULT_DEMO_CONFIG.teamBShort,
+      formatOvers: Number(row.format_overs || DEFAULT_DEMO_CONFIG.formatOvers),
+    };
+  }
+  return buildMatchConfig({
+    id: row.id,
+    title: row.title,
+    teamA: row.team_a,
+    teamB: row.team_b,
+    teamAShort: row.team_a_short,
+    teamBShort: row.team_b_short,
+    formatOvers: Number(row.format_overs || 5),
+  });
+}
+
+export async function loadMatchBalls(q: Queryable, matchId: string, matchEpoch: number): Promise<BallEvent[]> {
+  const { rows } = await q.query<{ balls: BallEvent[] | string }>(
+    `SELECT balls FROM match_overs WHERE match_id = $1 AND match_epoch = $2 ORDER BY innings ASC, over_number ASC`,
+    [matchId, matchEpoch]
+  );
+  const all: BallEvent[] = [];
+  for (const r of rows) {
+    const arr = typeof r.balls === "string" ? (JSON.parse(r.balls) as BallEvent[]) : r.balls;
+    if (Array.isArray(arr)) {
+      for (const b of arr) all.push(b);
+    }
+  }
+  return all.sort((a, b) => a.seq - b.seq);
+}
 
 const SHOT_ZONES = ["cover", "mid-wicket", "long-on", "third man", "square leg", "point", "straight"];
 const FIELDERS = ["M. Marsh", "S. Smith", "G. Maxwell", "P. Cummins", "V. Kohli", "R. Jadeja", "H. Pandya"];
@@ -42,7 +118,7 @@ export function computeDeliveryOverPosition(
 
 function generateDeliveryOutcome(
   isFreeHit: boolean,
-  forceEvent?: "four" | "six" | "wicket" | "wide" | "no_ball" | null
+  forceEvent?: SimForceEvent | null
 ): {
   runsOffBat: number;
   extraRuns: number;
@@ -51,6 +127,10 @@ function generateDeliveryOutcome(
   isWicket: boolean;
   wicketType: WicketType | null;
 } {
+  if (forceEvent === "zero") return { runsOffBat: 0, extraRuns: 0, extraType: "none", isLegal: true, isWicket: false, wicketType: null };
+  if (forceEvent === "one") return { runsOffBat: 1, extraRuns: 0, extraType: "none", isLegal: true, isWicket: false, wicketType: null };
+  if (forceEvent === "two") return { runsOffBat: 2, extraRuns: 0, extraType: "none", isLegal: true, isWicket: false, wicketType: null };
+  if (forceEvent === "three") return { runsOffBat: 3, extraRuns: 0, extraType: "none", isLegal: true, isWicket: false, wicketType: null };
   if (forceEvent === "four") return { runsOffBat: 4, extraRuns: 0, extraType: "none", isLegal: true, isWicket: false, wicketType: null };
   if (forceEvent === "six") return { runsOffBat: 6, extraRuns: 0, extraType: "none", isLegal: true, isWicket: false, wicketType: null };
   if (forceEvent === "wide") return { runsOffBat: 0, extraRuns: 1, extraType: "wide", isLegal: false, isWicket: false, wicketType: null };
@@ -143,36 +223,44 @@ export async function stepSimulation(
   db: Database,
   redis: RedisBus,
   matchId: string,
-  forceEvent?: "four" | "six" | "wicket" | "wide" | "no_ball" | null
+  forceEvent?: SimForceEvent | null
 ): Promise<{ ball: BallEvent | null; scorecard: MatchScorecard }> {
   const txOut = await db.withTx(async (tx) => {
     const matchRes = await tx.query<{
       id: string;
+      title: string;
+      team_a: string;
+      team_b: string;
+      team_a_short: string;
+      team_b_short: string;
+      format_overs: number;
+      config_json: Partial<MatchConfig> | null;
       match_epoch: number;
       last_seq: number;
       status: string;
       current_innings: number;
       state_json: MatchScorecard;
-    }>(`SELECT id, match_epoch, last_seq, status, current_innings, state_json FROM matches WHERE id = $1 FOR UPDATE`, [matchId]);
+    }>(
+      `SELECT id, title, team_a, team_b, team_a_short, team_b_short, format_overs, config_json, match_epoch, last_seq, status, current_innings, state_json
+       FROM matches WHERE id = $1 FOR UPDATE`,
+      [matchId]
+    );
 
     if (matchRes.rows.length === 0) {
       throw new Error(`Match ${matchId} not found`);
     }
     const matchRow = matchRes.rows[0];
+    const config = rowToMatchConfig(matchRow);
     const matchEpoch = Number(matchRow.match_epoch);
 
-    const ballRows = await tx.query<Record<string, unknown>>(
-      `SELECT * FROM balls WHERE match_id = $1 AND match_epoch = $2 ORDER BY seq ASC`,
-      [matchId, matchEpoch]
-    );
-    const existingBalls = ballRows.rows.map(rowToBallEvent);
+    const existingBalls = await loadMatchBalls(tx, matchId, matchEpoch);
     const preScorecard =
       Number(matchRow.last_seq) > 0 && matchRow.state_json?.innings1
         ? matchRow.state_json
-        : reduceMatchState(DEFAULT_DEMO_CONFIG, existingBalls);
+        : reduceMatchState(config, existingBalls);
 
     if (preScorecard.status === "completed") {
-      return { ball: null, ballId: null, scorecard: preScorecard, matchEpoch, scoredOver: null, inningsJustEnded: null };
+      return { ball: null, scorecard: preScorecard, matchEpoch, scoredOver: null, inningsJustEnded: null };
     }
 
     const activeInnings: 1 | 2 = preScorecard.innings1.isComplete ? 2 : 1;
@@ -188,7 +276,7 @@ export async function stepSimulation(
     const postOvers = formatOvers(postLegalBalls);
     const postRunRate = postLegalBalls > 0 ? Math.round(((postRuns * 6) / postLegalBalls) * 100) / 100 : 0;
     const target = activeInnings === 2 ? preScorecard.target : null;
-    const ballsRem = activeInnings === 2 ? Math.max(0, DEFAULT_DEMO_CONFIG.formatOvers * 6 - postLegalBalls) : 0;
+    const ballsRem = activeInnings === 2 ? Math.max(0, config.formatOvers * 6 - postLegalBalls) : 0;
     const reqRunRate =
       activeInnings === 2 && target !== null && ballsRem > 0 && postRuns < target
         ? Math.round((((target - postRuns) * 6) / ballsRem) * 100) / 100
@@ -205,18 +293,25 @@ export async function stepSimulation(
     };
 
     const shotZone = outcome.runsOffBat > 0 ? pickRandom(SHOT_ZONES) : null;
-    const fielderName = outcome.isWicket && (outcome.wicketType === "caught" || outcome.wicketType === "run_out") ? pickRandom(FIELDERS) : null;
+    const fielderName =
+      outcome.isWicket && (outcome.wicketType === "caught" || outcome.wicketType === "run_out")
+        ? pickRandom([...FIELDERS, ...config.teamABowlers, ...config.teamBBowlers])
+        : null;
     const isSpinner =
       innState.currentBowler.includes("Yadav") ||
       innState.currentBowler.includes("Patel") ||
       innState.currentBowler.includes("Zampa") ||
-      innState.currentBowler.includes("Maxwell");
+      innState.currentBowler.includes("Maxwell") ||
+      innState.currentBowler.includes("Rashid") ||
+      innState.currentBowler.includes("Santner") ||
+      innState.currentBowler.includes("Maharaj");
     const speedKph = isSpinner
       ? Math.round((84.5 + Math.random() * 8.5) * 10) / 10
       : Math.round((134.2 + Math.random() * 13.4) * 10) / 10;
 
     const dismissedBatter = outcome.isWicket ? innState.striker : null;
     const commentary = buildDeterministicCommentary({
+      seq: nextSeq,
       striker: innState.striker,
       bowler: innState.currentBowler,
       runsOffBat: outcome.runsOffBat,
@@ -226,11 +321,14 @@ export async function stepSimulation(
       isWicket: outcome.isWicket,
       wicketType: outcome.wicketType,
       dismissedBatter,
+      fielderName,
       shotZone,
+      deliverySpeedKph: speedKph,
       score: { runs: postRuns, wickets: postWickets, overs: postOvers },
       battingShort: innState.battingTeamShort,
     });
 
+    const nowIso = new Date().toISOString();
     const candidateBall: BallEvent = {
       seq: nextSeq,
       matchId,
@@ -256,45 +354,39 @@ export async function stepSimulation(
       commentary,
       commentarySource: "fallback",
       score: scoreSnapshot,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
     };
 
-    const nextScorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, [...existingBalls, candidateBall]);
+    const nextScorecard = reduceMatchState(config, [...existingBalls, candidateBall]);
+    const postInn = activeInnings === 1 ? nextScorecard.innings1 : nextScorecard.innings2;
+    const inningsJustEnded =
+      postInn.isComplete && !(activeInnings === 1 ? preScorecard.innings1.isComplete : preScorecard.innings2.isComplete);
+    const overCompleted = (outcome.isLegal && postLegalBalls % 6 === 0) || inningsJustEnded;
 
-    const insertRes = await tx.query<{ id: string }>(
-      `INSERT INTO balls (
-        match_id, match_epoch, seq, innings, over_number, ball_in_over, is_legal,
-        striker_name, non_striker_name, bowler_name, runs_off_bat, extra_runs, extra_type,
-        total_runs, is_wicket, wicket_type, dismissed_batter, fielder_name, shot_zone,
-        delivery_speed_kph, commentary, commentary_source, score_snapshot
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'fallback',$22::jsonb)
-      RETURNING id`,
+    const overRes = await tx.query<{ over_runs: number }>(
+      `INSERT INTO match_overs (
+        match_id, match_epoch, innings, over_number, bowler_name, over_runs, over_wickets, is_complete, balls, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, NOW())
+      ON CONFLICT (match_id, match_epoch, innings, over_number) DO UPDATE SET
+        bowler_name = EXCLUDED.bowler_name,
+        over_runs = match_overs.over_runs + EXCLUDED.over_runs,
+        over_wickets = match_overs.over_wickets + EXCLUDED.over_wickets,
+        is_complete = match_overs.is_complete OR EXCLUDED.is_complete,
+        balls = COALESCE(match_overs.balls, '[]'::jsonb) || EXCLUDED.balls,
+        updated_at = NOW()
+      RETURNING over_runs`,
       [
         matchId,
         matchEpoch,
-        nextSeq,
         activeInnings,
         overNumber,
-        ballInOver,
-        outcome.isLegal,
-        candidateBall.striker,
-        candidateBall.nonStriker,
         candidateBall.bowler,
-        outcome.runsOffBat,
-        outcome.extraRuns,
-        outcome.extraType,
         totalRuns,
-        outcome.isWicket,
-        outcome.wicketType,
-        dismissedBatter,
-        fielderName,
-        shotZone,
-        speedKph,
-        commentary,
-        JSON.stringify(scoreSnapshot),
+        outcome.isWicket ? 1 : 0,
+        overCompleted,
+        JSON.stringify([candidateBall]),
       ]
     );
-    candidateBall.createdAt = new Date().toISOString();
 
     await tx.query(
       `UPDATE matches
@@ -303,20 +395,9 @@ export async function stepSimulation(
       [nextSeq, nextScorecard.currentInnings, nextScorecard.status, JSON.stringify(nextScorecard), matchId]
     );
 
-    const postInn = activeInnings === 1 ? nextScorecard.innings1 : nextScorecard.innings2;
-    const inningsJustEnded =
-      postInn.isComplete && !(activeInnings === 1 ? preScorecard.innings1.isComplete : preScorecard.innings2.isComplete);
-    const overCompleted = (outcome.isLegal && postLegalBalls % 6 === 0) || inningsJustEnded;
-
     let scoredOver: { overNumber: number; actualRuns: number; actualBucket: ReturnType<typeof getBucket> } | null = null;
     if (overCompleted) {
-      const overSumRes = await tx.query<{ sum_runs: string }>(
-        `SELECT COALESCE(SUM(total_runs), 0)::text AS sum_runs
-         FROM balls
-         WHERE match_id = $1 AND match_epoch = $2 AND innings = $3 AND over_number = $4`,
-        [matchId, matchEpoch, activeInnings, overNumber]
-      );
-      const actualRuns = Number(overSumRes.rows[0]?.sum_runs ?? 0);
+      const actualRuns = Number(overRes.rows[0]?.over_runs ?? 0);
       const actualBucket = getBucket(actualRuns);
 
       const pendingPreds = await tx.query<{ id: string; bucket: "0-5" | "6-10" | "11+" }>(
@@ -339,7 +420,6 @@ export async function stepSimulation(
 
     return {
       ball: candidateBall,
-      ballId: insertRes.rows[0].id,
       scorecard: nextScorecard,
       matchEpoch,
       scoredOver,
@@ -347,7 +427,7 @@ export async function stepSimulation(
     };
   });
 
-  if (txOut.ball && txOut.ballId) {
+  if (txOut.ball) {
     await redis.pushBallToRingBuffer(matchId, txOut.matchEpoch, txOut.ball);
     await redis.delCache("krikbuzz:cache:matches");
     await redis.publish(`krikbuzz:match:${matchId}:events`, JSON.stringify({ type: "ball", ...txOut.ball }));
@@ -368,9 +448,8 @@ export async function stepSimulation(
     }
 
     const ball = txOut.ball;
-    const ballId = txOut.ballId;
     setImmediate(() => {
-      enhanceBallCommentaryAsync(db, redis, ballId, ball).catch(() => {});
+      enhanceBallCommentaryAsync(db, redis, ball).catch(() => {});
       if (ball.isWicket) {
         sendWicketPushNotifications(db, ball).catch(() => {});
       }
@@ -383,9 +462,102 @@ export async function stepSimulation(
   return { ball: txOut.ball, scorecard: txOut.scorecard };
 }
 
+export async function undoLastBall(db: Database, redis: RedisBus, matchId: string): Promise<MatchScorecard> {
+  const txOut = await db.withTx(async (tx) => {
+    const matchRes = await tx.query<{
+      id: string;
+      title: string;
+      team_a: string;
+      team_b: string;
+      team_a_short: string;
+      team_b_short: string;
+      format_overs: number;
+      config_json: Partial<MatchConfig> | null;
+      match_epoch: number;
+    }>(
+      `SELECT id, title, team_a, team_b, team_a_short, team_b_short, format_overs, config_json, match_epoch
+       FROM matches WHERE id = $1 FOR UPDATE`,
+      [matchId]
+    );
+    if (matchRes.rows.length === 0) throw new Error(`Match ${matchId} not found`);
+    const matchRow = matchRes.rows[0];
+    const matchEpoch = Number(matchRow.match_epoch);
+    const config = rowToMatchConfig(matchRow);
+
+    const existingBalls = await loadMatchBalls(tx, matchId, matchEpoch);
+    if (existingBalls.length === 0) {
+      return { matchEpoch, remaining: [], scorecard: reduceMatchState(config, []) };
+    }
+
+    const removed = existingBalls[existingBalls.length - 1];
+    const remaining = existingBalls.slice(0, -1);
+
+    const overRes = await tx.query<{ balls: BallEvent[] | string }>(
+      `SELECT balls FROM match_overs WHERE match_id = $1 AND match_epoch = $2 AND innings = $3 AND over_number = $4`,
+      [matchId, matchEpoch, removed.innings, removed.over]
+    );
+    if (overRes.rows.length > 0) {
+      const raw = overRes.rows[0].balls;
+      const arr = typeof raw === "string" ? (JSON.parse(raw) as BallEvent[]) : raw;
+      const nextArr = arr.filter((b) => b.seq !== removed.seq);
+      if (nextArr.length === 0) {
+        await tx.query(
+          `DELETE FROM match_overs WHERE match_id = $1 AND match_epoch = $2 AND innings = $3 AND over_number = $4`,
+          [matchId, matchEpoch, removed.innings, removed.over]
+        );
+      } else {
+        const runsSum = nextArr.reduce((s, b) => s + b.totalRuns, 0);
+        const wktsSum = nextArr.reduce((s, b) => s + (b.isWicket ? 1 : 0), 0);
+        await tx.query(
+          `UPDATE match_overs SET balls = $5::jsonb, over_runs = $6, over_wickets = $7, is_complete = FALSE, updated_at = NOW()
+           WHERE match_id = $1 AND match_epoch = $2 AND innings = $3 AND over_number = $4`,
+          [matchId, matchEpoch, removed.innings, removed.over, JSON.stringify(nextArr), runsSum, wktsSum]
+        );
+      }
+    }
+
+    const nextScorecard = reduceMatchState(config, remaining);
+    await tx.query(
+      `UPDATE matches SET last_seq = $1, current_innings = $2, status = $3, state_json = $4::jsonb, updated_at = NOW() WHERE id = $5`,
+      [nextScorecard.lastSeq, nextScorecard.currentInnings, nextScorecard.status, JSON.stringify(nextScorecard), matchId]
+    );
+    return { matchEpoch, remaining, scorecard: nextScorecard };
+  });
+
+  await redis.hydrateBallRingBuffer(matchId, txOut.matchEpoch, txOut.remaining);
+  await redis.delCache("krikbuzz:cache:matches");
+  await redis.publish(
+    `krikbuzz:match:${matchId}:events`,
+    JSON.stringify({
+      type: "scorecard_sync",
+      matchEpoch: txOut.matchEpoch,
+      scorecard: txOut.scorecard,
+      inningsSummaries: [],
+      activePredictionWindow: txOut.scorecard.activePredictionWindow ?? null,
+    })
+  );
+  return txOut.scorecard;
+}
+
 export async function resetMatchEpoch(db: Database, redis: RedisBus, matchId: string): Promise<number> {
-  const initialScorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, []);
   const newEpoch = await db.withTx(async (tx) => {
+    const mRes = await tx.query<{
+      id: string;
+      title: string;
+      team_a: string;
+      team_b: string;
+      team_a_short: string;
+      team_b_short: string;
+      format_overs: number;
+      config_json: Partial<MatchConfig> | null;
+    }>(
+      `SELECT id, title, team_a, team_b, team_a_short, team_b_short, format_overs, config_json
+       FROM matches WHERE id = $1 FOR UPDATE`,
+      [matchId]
+    );
+    const config = mRes.rows.length > 0 ? rowToMatchConfig(mRes.rows[0]) : DEFAULT_DEMO_CONFIG;
+    const initialScorecard = reduceMatchState(config, []);
+
     const res = await tx.query<{ match_epoch: number }>(
       `UPDATE matches
        SET match_epoch = match_epoch + 1, last_seq = 0, current_innings = 1, status = 'live', state_json = $1::jsonb, updated_at = NOW()
@@ -403,10 +575,10 @@ export async function resetMatchEpoch(db: Database, redis: RedisBus, matchId: st
     JSON.stringify({ type: "match_reset", matchId, newEpoch, reason: "loop_restarted" })
   );
 
-  // Retain only last 2 epochs for match play data, and cap chat_messages to latest 200 without wiping across loops
+  // Retain only last 2 epochs for match overs/predictions/summaries, and keep match chat capped per match
   const minKeepEpoch = newEpoch - 1;
   if (minKeepEpoch > 1) {
-    for (const table of ["balls", "predictions", "innings_summaries"] as const) {
+    for (const table of ["match_overs", "predictions", "innings_summaries"] as const) {
       await db.query(`DELETE FROM ${table} WHERE match_id = $1 AND match_epoch < $2`, [matchId, minKeepEpoch]);
     }
   }
@@ -482,34 +654,37 @@ export class DemoSimulator {
     if (this.paused || this.ticking || this.stopped) return;
     this.ticking = true;
     try {
-      const isLeader = await this.redis.acquireSimLock("krikbuzz:lock:simulator:demo", this.instanceId, 6000);
-      if (!isLeader) return;
+      const { rows } = await this.db.query<{
+        id: string;
+        status: string;
+        updated_at: string;
+        last_seq: number;
+      }>(`SELECT id, status, updated_at, last_seq FROM matches WHERE auto_sim = TRUE ORDER BY (id = 'demo') DESC, id ASC`);
 
-      const { rows } = await this.db.query<{ status: string; updated_at: string; last_seq: number }>(
-        `SELECT status, updated_at, last_seq FROM matches WHERE id = 'demo'`
-      );
-      if (rows.length === 0) return;
+      for (const match of rows) {
+        if (match.status === "scheduled") continue;
+        // Strict per-match demand check: only tick a match if actively opened/viewed (or seed first 2 balls of demo)
+        if (!metrics.isSimDemandActive(match.id) && !(match.id === "demo" && Number(match.last_seq) < 2)) {
+          continue;
+        }
+        const isLeader = await this.redis.acquireSimLock(`krikbuzz:lock:simulator:${match.id}`, this.instanceId, 6000);
+        if (!isLeader) continue;
 
-      const { status, updated_at, last_seq } = rows[0];
-      // Sleep simulator when 0 viewers are connected (after seeding first 2 balls on empty match)
-      if (!metrics.isSimDemandActive() && Number(last_seq) >= 2) {
-        return;
+        const ageMs = Date.now() - new Date(match.updated_at).getTime();
+        if (match.status === "innings_break") {
+          if (ageMs < 6000) continue;
+          await stepSimulation(this.db, this.redis, match.id);
+          continue;
+        }
+        if (match.status === "completed") {
+          // Only loop the default demo match indefinitely; admin-created matches finish cleanly
+          if (match.id === "demo" && ageMs >= 10000) {
+            await resetMatchEpoch(this.db, this.redis, match.id);
+          }
+          continue;
+        }
+        await stepSimulation(this.db, this.redis, match.id);
       }
-      const ageMs = Date.now() - new Date(updated_at).getTime();
-
-      if (status === "innings_break") {
-        if (ageMs < 6000) return;
-        await stepSimulation(this.db, this.redis, "demo");
-        return;
-      }
-
-      if (status === "completed") {
-        if (ageMs < 10000) return;
-        await resetMatchEpoch(this.db, this.redis, "demo");
-        return;
-      }
-
-      await stepSimulation(this.db, this.redis, "demo");
     } finally {
       this.ticking = false;
     }

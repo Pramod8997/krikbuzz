@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -69,7 +69,7 @@ export async function createDatabase(): Promise<Database> {
         await pglite.close();
       },
     };
-    await migrateAndSeed(db, env.ADMIN_SEED_PASSWORD);
+    await migrateAndSeed(db, env.ADMIN_SEED_PASSWORD, env.ADMIN_USERNAME);
     return db;
   }
 
@@ -130,29 +130,37 @@ export async function createDatabase(): Promise<Database> {
     },
   };
 
-  await migrateAndSeed(db, env.ADMIN_SEED_PASSWORD);
+  await migrateAndSeed(db, env.ADMIN_SEED_PASSWORD, env.ADMIN_USERNAME);
   return db;
 }
 
-async function migrateAndSeed(db: Database, adminPassword: string): Promise<void> {
-  const migrationSql = await readFile(join(__dirname, "../drizzle/0001_init.sql"), "utf8");
+async function migrateAndSeed(db: Database, adminPassword: string, adminUsername?: string): Promise<void> {
+  const drizzleDir = join(__dirname, "../drizzle");
+  const migrationFiles = (await readdir(drizzleDir)).filter((f) => f.endsWith(".sql")).sort();
+  const migrationSqls = await Promise.all(migrationFiles.map((f) => readFile(join(drizzleDir, f), "utf8")));
 
   await db.withTx(async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock(7281904)");
-    if (tx.exec) {
-      await tx.exec(migrationSql);
-    } else {
-      await tx.query(migrationSql);
+    for (const sql of migrationSqls) {
+      if (tx.exec) {
+        await tx.exec(sql);
+      } else {
+        await tx.query(sql);
+      }
     }
 
     const adminHash = await hashPassword(adminPassword);
     const fanHash = await hashPassword("Fan@1234");
+    const cleanAdminUser = adminUsername?.trim() || null;
 
     await tx.query(
-      `INSERT INTO users (email, password_hash, name, role)
-       VALUES ($1, $2, 'Match Admin', 'admin')
-       ON CONFLICT (email) DO NOTHING`,
-      ["admin@krikbuzz.live", adminHash]
+      `INSERT INTO users (email, username, password_hash, name, role)
+       VALUES ($1, $2, $3, 'Match Admin', 'admin')
+       ON CONFLICT (email) DO UPDATE
+         SET password_hash = EXCLUDED.password_hash,
+             username = COALESCE(EXCLUDED.username, users.username),
+             role = 'admin'`,
+      ["admin@krikbuzz.live", cleanAdminUser, adminHash]
     );
     await tx.query(
       `INSERT INTO users (email, password_hash, name, role)
@@ -163,9 +171,10 @@ async function migrateAndSeed(db: Database, adminPassword: string): Promise<void
 
     const initialScorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, []);
     await tx.query(
-      `INSERT INTO matches (id, title, team_a, team_b, team_a_short, team_b_short, format_overs, status, match_epoch, last_seq, current_innings, state_json)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'live', 1, 0, 1, $8::jsonb)
-       ON CONFLICT (id) DO NOTHING`,
+      `INSERT INTO matches (id, title, team_a, team_b, team_a_short, team_b_short, format_overs, status, match_epoch, last_seq, current_innings, state_json, config_json, auto_sim)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'live', 1, 0, 1, $8::jsonb, $9::jsonb, TRUE)
+       ON CONFLICT (id) DO UPDATE
+         SET config_json = COALESCE(matches.config_json, EXCLUDED.config_json)`,
       [
         DEFAULT_DEMO_CONFIG.id,
         DEFAULT_DEMO_CONFIG.title,
@@ -175,6 +184,7 @@ async function migrateAndSeed(db: Database, adminPassword: string): Promise<void
         DEFAULT_DEMO_CONFIG.teamBShort,
         DEFAULT_DEMO_CONFIG.formatOvers,
         JSON.stringify(initialScorecard),
+        JSON.stringify(DEFAULT_DEMO_CONFIG),
       ]
     );
   });

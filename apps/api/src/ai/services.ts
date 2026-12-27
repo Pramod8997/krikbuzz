@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { GoogleGenAI, Type, type Schema } from "@google/genai";
 import {
   DEFAULT_DEMO_CONFIG,
-  formatOverDisplay,
   reduceMatchState,
   type AskEvidence,
   type AskResponse,
   type BallEvent,
   type InningsSummaryPayload,
+  type MatchConfig,
   type MatchScorecard,
 } from "@krikbuzz/shared";
 import { z } from "zod";
@@ -16,6 +16,7 @@ import { singleFlight, type RedisBus } from "../redis.ts";
 import { getEnv } from "../config/env.ts";
 import { metrics, type AiFeature } from "../metrics.ts";
 import { sanitizeText } from "../auth.ts";
+import { loadMatchBalls, rowToMatchConfig } from "../simulator/demoSimulator.ts";
 
 // --- Bulkhead Semaphore + 30s Circuit Breaker ---
 
@@ -151,7 +152,12 @@ async function callGeminiJson<T>(opts: {
     recordGeminiOutcome(true);
     metrics.incAiRequest(opts.feature, "ai");
     return parsed.data;
-  } catch {
+  } catch (err: unknown) {
+    const msg = String(err ?? "");
+    const status = (err as { status?: number })?.status;
+    if (status === 429 || msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
+      circuitOpenUntil = Date.now() + 60_000;
+    }
     recordGeminiOutcome(false);
     metrics.incAiRequest(opts.feature, "error");
     return null;
@@ -289,6 +295,16 @@ export async function moderateChatMessage(
   const tier1 = deterministicModerationCheck(clean);
   if (!tier1.allowed) return { ...tier1, tier: "tier1" };
 
+  // Fast-pass crisp benign sports banter locally without burning Gemini RPM/tokens
+  const lowerClean = clean.toLowerCase();
+  const words = lowerClean.split(/\s+/).filter(Boolean);
+  const suspicious = /(stupid|dumb|trash|loser|ugly|hate|shut|tera|teri|chup|bhag|kutte|kutta|kamina|suar|haram|saala|sala|chakka)/i.test(
+    lowerClean
+  );
+  if (!suspicious && words.length <= 6 && /^[a-z0-9\s!?.,'"#+\-]+$/i.test(clean)) {
+    return { allowed: true };
+  }
+
   const env = getEnv();
   const res = await callGeminiJson({
     feature: "moderation",
@@ -366,15 +382,15 @@ const commentaryTimestamps: number[] = [];
 export async function enhanceBallCommentaryAsync(
   db: Database,
   redis: RedisBus,
-  ballId: string,
   ball: BallEvent
 ): Promise<void> {
   const env = getEnv();
-  if (env.AI_COMMENTARY_MODE === "off") {
+  if (env.AI_COMMENTARY_MODE === "off" || !isLlmAllowedForFeature("commentary")) {
     metrics.incAiRequest("commentary", "sleep");
     return;
   }
-  if (metrics.getActiveWsCount() <= 0) {
+  // Strict per-match guard: background/unopened matches never access Gemini API
+  if (metrics.getActiveWsCount(ball.matchId) <= 0) {
     metrics.incAiRequest("commentary", "sleep");
     return;
   }
@@ -433,7 +449,19 @@ export async function enhanceBallCommentaryAsync(
   const verifiedNums = extractVerifiedNumbers(factInput);
   if (!verifyAnswerNumbers(line, verifiedNums)) return;
 
-  await db.query(`UPDATE balls SET commentary = $1, commentary_source = 'ai' WHERE id = $2`, [line, ballId]);
+  const ovRes = await db.query<{ balls: BallEvent[] | string }>(
+    `SELECT balls FROM match_overs WHERE match_id = $1 AND match_epoch = $2 AND innings = $3 AND over_number = $4`,
+    [ball.matchId, ball.matchEpoch, ball.innings, ball.over]
+  );
+  if (ovRes.rows.length > 0) {
+    const raw = ovRes.rows[0].balls;
+    const arr = typeof raw === "string" ? (JSON.parse(raw) as BallEvent[]) : raw;
+    const updated = arr.map((b) => (b.seq === ball.seq ? { ...b, commentary: line, commentarySource: "ai" as const } : b));
+    await db.query(
+      `UPDATE match_overs SET balls = $5::jsonb, updated_at = NOW() WHERE match_id = $1 AND match_epoch = $2 AND innings = $3 AND over_number = $4`,
+      [ball.matchId, ball.matchEpoch, ball.innings, ball.over, JSON.stringify(updated)]
+    );
+  }
   await redis.updateBallInRingBuffer(ball.matchId, ball.matchEpoch, ball.seq, line, "ai");
   await redis.publish(
     `krikbuzz:match:${ball.matchId}:events`,
@@ -465,8 +493,8 @@ export interface MatchFactSheet {
   last5Balls: Array<{ seq: number; overDisplay: string; totalRuns: number; striker: string; bowler: string; isWicket: boolean; commentary: string }>;
 }
 
-export function buildMatchFactSheet(balls: BallEvent[]): MatchFactSheet {
-  const scorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, balls);
+export function buildMatchFactSheet(balls: BallEvent[], config: MatchConfig = DEFAULT_DEMO_CONFIG): MatchFactSheet {
+  const scorecard = reduceMatchState(config, balls);
 
   const batterSeqs = new Map<string, number[]>();
   const bowlerSeqs = new Map<string, number[]>();
@@ -539,12 +567,17 @@ export function buildMatchFactSheet(balls: BallEvent[]): MatchFactSheet {
   };
 }
 
-export function deterministicAsk(question: string, facts: MatchFactSheet): AskResponse {
-  const q = question.toLowerCase();
+export interface DeterministicAskOutcome extends AskResponse {
+  matched?: boolean;
+  hardRefusal?: boolean;
+}
+
+export function deterministicAsk(question: string, facts: MatchFactSheet): DeterministicAskOutcome {
+  const q = question.toLowerCase().trim();
 
   if (
     isPromptInjection(question) ||
-    /(salary|contract|ipl\s*\d{4}|weather|rain forecast|who will win|predict.*winner|betting|odds|career|world cup \d{4}|age|wife|born)/i.test(
+    /(salary|contract|ipl\s*\d{4}|weather|rain forecast|who will win|predict.*winner|betting|odds|career|world cup \d{4}|age\b|wife|born|god\s+of\s+cricket|who\s+is\s+the\s+king|prime\s+minister|president)/i.test(
       q
     )
   ) {
@@ -553,6 +586,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
         "I can only answer questions about events and statistics recorded in the current match. External records, salaries, weather, or future predictions are unavailable.",
       grounded: true,
       refused: true,
+      hardRefusal: true,
       evidence: [],
     };
   }
@@ -562,19 +596,44 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: "No deliveries have been bowled yet in the current match, so there are no match stats to report.",
       grounded: true,
       refused: true,
+      hardRefusal: true,
       evidence: [],
     };
   }
 
   const activeInn = facts.currentInnings === 1 ? facts.scorecard.innings1 : facts.scorecard.innings2;
 
-  if (/(who\s+is\s+bowling|current\s*bowler|bowler\s+now|who\s+bowled|bowling\s+now|bowler\s+stats)/i.test(q) || /^bowler\??$/.test(q)) {
+  if (/^(stats|stat|overview|scoreboard|scorecard|summary|live\s*stats|match\s*stats|details|score\s*details)\??$/i.test(q) || /\b(match\s+stats|full\s+stats|batting\s+stats|bowling\s+stats)\b/i.test(q)) {
+    const topBat = facts.topScorers[0];
+    const bestBowl = facts.bestBowlers[0];
+    const batPart = topBat ? ` Top scorer: ${topBat.name} ${topBat.runs} (${topBat.ballsFaced}).` : "";
+    const bowlPart = bestBowl ? ` Best bowler: ${bestBowl.name} ${bestBowl.wickets}/${bestBowl.runsConceded} (${bestBowl.oversDisplay}).` : "";
+    return {
+      answer: `${activeInn.battingTeam} are ${activeInn.runs}/${activeInn.wickets} in ${activeInn.overs} overs (CRR ${activeInn.runRate}). At crease: ${activeInn.striker} & ${activeInn.nonStriker}; bowling: ${activeInn.currentBowler}.${batPart}${bowlPart}`,
+      grounded: true,
+      refused: false,
+      matched: true,
+      evidence: [
+        {
+          type: "score",
+          label: `${activeInn.battingTeamShort} ${activeInn.runs}/${activeInn.wickets} (${activeInn.overs})`,
+          seq: facts.scorecard.lastSeq,
+        },
+        ...(topBat
+          ? [{ type: "batter_stat", label: `${topBat.name}: ${topBat.runs}(${topBat.ballsFaced})`, seq: topBat.evidenceSeqs.at(-1) ?? facts.scorecard.lastSeq }]
+          : []),
+      ],
+    };
+  }
+
+  if (/(who\s+is\s+bowling|current\s*bowler|bowler.?s?\s*name|who\s+bowled|bowling\s+now|bowler\s+stats|who.*bowling|name\s+of\s+(the\s+)?bowler)/i.test(q) || /^bowler\??$/.test(q)) {
     const bw = activeInn.bowlers.find((x) => x.name === activeInn.currentBowler);
     const seq = facts.scorecard.lastSeq;
     return {
       answer: `${activeInn.currentBowler} is currently bowling (${bw ? `${bw.wickets} wicket${bw.wickets === 1 ? "" : "s"} for ${bw.runsConceded} runs in ${bw.oversDisplay} overs, economy ${bw.economy}` : "0 wickets for 0 runs in 0.0 overs"}).`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence: [
         {
           type: "bowler_stat",
@@ -585,7 +644,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
     };
   }
 
-  if (/(who\s+is\s+batting|current\s*batter|on\s+strike|striker|non.?striker|partnership|at\s+the\s+crease)/i.test(q)) {
+  if (/(who\s+is\s+batting|current\s*batter|batter.?s?\s*name|batsman.?s?\s*name|on\s+strike|striker|non.?striker|partnership|at\s+the\s+crease|who.*batting)/i.test(q) || /^(batters?|batsman|striker)\??$/.test(q)) {
     const s1 = activeInn.batters.find((b) => b.name === activeInn.striker);
     const s2 = activeInn.batters.find((b) => b.name === activeInn.nonStriker);
     const seq = facts.scorecard.lastSeq;
@@ -593,6 +652,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: `${activeInn.striker} (${s1?.runs ?? 0} off ${s1?.ballsFaced ?? 0}) and ${activeInn.nonStriker} (${s2?.runs ?? 0} off ${s2?.ballsFaced ?? 0}) are at the crease. Partnership: ${activeInn.currentPartnership.runs} runs off ${activeInn.currentPartnership.balls} balls.`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence: [
         {
           type: "batter_stat",
@@ -611,6 +671,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
         answer: `${b.name} has scored ${b.runs} runs off ${b.ballsFaced} balls (${b.fours} fours, ${b.sixes} sixes, strike rate ${b.strikeRate}) in Innings ${b.innings}.`,
         grounded: true,
         refused: false,
+        matched: true,
         evidence: [{ type: "batter_stat", label: `${b.name}: ${b.runs} (${b.ballsFaced})`, seq }],
       };
     }
@@ -624,6 +685,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
         answer: `${bw.name} has bowled ${bw.oversDisplay} overs for ${bw.runsConceded} runs and ${bw.wickets} wicket${bw.wickets === 1 ? "" : "s"} (economy ${bw.economy}) in Innings ${bw.innings}.`,
         grounded: true,
         refused: false,
+        matched: true,
         evidence: [{ type: "bowler_stat", label: `${bw.name}: ${bw.wickets}/${bw.runsConceded} (${bw.oversDisplay})`, seq }],
       };
     }
@@ -642,6 +704,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
         answer: `${names} are joint top scorers with ${runs} runs each.`,
         grounded: true,
         refused: false,
+        matched: true,
         evidence,
       };
     }
@@ -650,6 +713,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: `${top.name} is the top scorer so far with ${top.runs} runs off ${top.ballsFaced} balls (strike rate ${top.strikeRate}).`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence,
     };
   }
@@ -660,6 +724,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: `${best.name} has the best bowling figures with ${best.wickets} wicket${best.wickets === 1 ? "" : "s"} for ${best.runsConceded} runs in ${best.oversDisplay} overs (economy ${best.economy}).`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence: [
         {
           type: "bowler_stat",
@@ -676,6 +741,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: `Over ${ho.overNumber} of Innings ${ho.innings} bowled by ${ho.bowler} is the highest-scoring over with ${ho.runs} runs.`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence: [
         {
           type: "over_stat",
@@ -693,6 +759,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
         answer: `No wickets have fallen so far. Current score is ${activeInn.battingTeamShort} ${activeInn.runs}/${activeInn.wickets} in ${activeInn.overs} overs.`,
         grounded: true,
         refused: false,
+        matched: true,
         evidence: [{ type: "score", label: `${activeInn.battingTeamShort} ${activeInn.runs}/${activeInn.wickets}`, seq: facts.scorecard.lastSeq }],
       };
     }
@@ -701,6 +768,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: `${fows.length} wicket${fows.length === 1 ? "" : "s"} have fallen. Most recent: ${latest.batter} at ${latest.runs} (${latest.overs} overs).`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence: fows.slice(-3).map((f) => ({ type: "wicket", label: `${f.batter} (${f.overs})`, seq: f.seq })),
     };
   }
@@ -711,6 +779,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: `On ${last.overDisplay}, ${last.bowler} bowled to ${last.striker} for ${last.totalRuns} run${last.totalRuns === 1 ? "" : "s"}. ${activeInn.battingTeamShort} are ${activeInn.runs}/${activeInn.wickets} (${activeInn.overs}).`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence: facts.last5Balls.slice(-3).map((b) => ({ type: "ball", label: `${b.overDisplay}: ${b.totalRuns}r`, seq: b.seq })),
     };
   }
@@ -721,11 +790,24 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: `${activeInn.battingTeamShort} have ${ex.total} extras in Innings ${activeInn.innings} (${ex.wides} wides, ${ex.noBalls} no-balls, ${ex.byes} byes, ${ex.legByes} leg-byes).`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence: [{ type: "score", label: `Extras: ${ex.total}`, seq: facts.scorecard.lastSeq }],
     };
   }
 
-  if (/(score|runs|target|need|chase|required|run\s*rate|crr|rrr|overs|status|winning|result|summary|equation|how\s+many)/i.test(q)) {
+  if (/(six|sixes|four|fours|boundar)/i.test(q)) {
+    const fours = facts.allBatters.reduce((s, b) => s + b.fours, 0);
+    const sixes = facts.allBatters.reduce((s, b) => s + b.sixes, 0);
+    return {
+      answer: `Boundaries hit so far across the match: ${fours} fours and ${sixes} sixes.`,
+      grounded: true,
+      refused: false,
+      matched: true,
+      evidence: [{ type: "score", label: `${fours}x4 • ${sixes}x6`, seq: facts.scorecard.lastSeq }],
+    };
+  }
+
+  if (/(score|runs|target|need|chase|required|run\s*rate|crr|rrr|overs|balls\s*left|status|winning|result|equation|how\s+many)/i.test(q)) {
     const chasePart =
       facts.currentInnings === 2 && activeInn.target !== null && !activeInn.isComplete
         ? ` Need ${activeInn.runsNeeded} runs from ${activeInn.ballsRemaining} balls (required rate ${activeInn.reqRunRate ?? 0}).`
@@ -736,6 +818,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       answer: `${activeInn.battingTeam} are ${activeInn.runs}/${activeInn.wickets} in ${activeInn.overs} overs (run rate ${activeInn.runRate}).${chasePart}`,
       grounded: true,
       refused: false,
+      matched: true,
       evidence: [
         {
           type: "score",
@@ -751,6 +834,7 @@ export function deterministicAsk(question: string, facts: MatchFactSheet): AskRe
       "I can only answer questions about the current match (score, batters, bowlers, overs, wickets, extras, and run rates).",
     grounded: true,
     refused: true,
+    matched: false,
     evidence: [],
   };
 }
@@ -789,18 +873,26 @@ async function getFactSheetCached(
   }
 
   return singleFlight(`factsheet:${matchId}:${matchEpoch}:${lastSeq}`, async () => {
+    const mRes = await db.query<{
+      id: string;
+      title: string;
+      team_a: string;
+      team_b: string;
+      team_a_short: string;
+      team_b_short: string;
+      format_overs: number;
+      config_json: Partial<MatchConfig> | null;
+    }>(`SELECT id, title, team_a, team_b, team_a_short, team_b_short, format_overs, config_json FROM matches WHERE id = $1`, [matchId]);
+    const config = mRes.rows.length > 0 ? rowToMatchConfig(mRes.rows[0]) : DEFAULT_DEMO_CONFIG;
+
     let balls = redis ? await redis.getBallsFromRingBuffer(matchId, matchEpoch, 0, lastSeq) : null;
     if (balls === null) {
-      const { rows } = await db.query<Record<string, unknown>>(
-        `SELECT * FROM balls WHERE match_id = $1 AND match_epoch = $2 ORDER BY seq ASC`,
-        [matchId, matchEpoch]
-      );
-      balls = rows.map(rowToBallEvent);
+      balls = await loadMatchBalls(db, matchId, matchEpoch);
       if (redis && balls.length > 0) {
         await redis.hydrateBallRingBuffer(matchId, matchEpoch, balls);
       }
     }
-    const facts = buildMatchFactSheet(balls);
+    const facts = buildMatchFactSheet(balls, config);
     if (redis) {
       await redis.setCache(cacheKey, JSON.stringify(facts), 60);
     }
@@ -847,10 +939,25 @@ export async function answerMatchQuestion(
   }
 
   const facts = await getFactSheetCached(db, redis, matchId, matchEpoch, lastSeq);
-  const fallback = deterministicAsk(cleanQ, facts);
-  // Skip Gemini entirely if 0 balls or unambiguous out-of-scope/refusal when Gemini is disabled;
-  // for non-cricket/injection prompts, return deterministic refusal immediately (0 tokens).
-  if (facts.totalBalls === 0 || isPromptInjection(cleanQ) || fallback.refused) {
+  const det = deterministicAsk(cleanQ, facts);
+  const toPublicAsk = (d: DeterministicAskOutcome): AskResponse => ({
+    answer: d.answer,
+    grounded: d.grounded,
+    refused: d.refused,
+    evidence: d.evidence,
+  });
+
+  // Zero-token fast paths: empty match, injection/off-topic hard refusals, OR answered deterministically,
+  // OR if the target match is not currently open by any viewer/client.
+  if (facts.totalBalls === 0 || isPromptInjection(cleanQ) || det.hardRefusal || det.matched) {
+    const out = toPublicAsk(det);
+    if (redis) await redis.setCache(askCacheKey, JSON.stringify(out), 30);
+    return out;
+  }
+
+  const fallback = toPublicAsk(det);
+  if (!metrics.isViewerActive(matchId)) {
+    metrics.incAiRequest("ask", "sleep");
     if (redis) await redis.setCache(askCacheKey, JSON.stringify(fallback), 30);
     return fallback;
   }
@@ -955,12 +1062,19 @@ export async function generateInningsSummaryAsync(
   matchEpoch: number,
   innings: 1 | 2
 ): Promise<void> {
-  const { rows } = await db.query<Record<string, unknown>>(
-    `SELECT * FROM balls WHERE match_id = $1 AND match_epoch = $2 ORDER BY seq ASC`,
-    [matchId, matchEpoch]
-  );
-  const balls = rows.map(rowToBallEvent);
-  const facts = buildMatchFactSheet(balls);
+  const mRes = await db.query<{
+    id: string;
+    title: string;
+    team_a: string;
+    team_b: string;
+    team_a_short: string;
+    team_b_short: string;
+    format_overs: number;
+    config_json: Partial<MatchConfig> | null;
+  }>(`SELECT id, title, team_a, team_b, team_a_short, team_b_short, format_overs, config_json FROM matches WHERE id = $1`, [matchId]);
+  const config = mRes.rows.length > 0 ? rowToMatchConfig(mRes.rows[0]) : DEFAULT_DEMO_CONFIG;
+  const balls = await loadMatchBalls(db, matchId, matchEpoch);
+  const facts = buildMatchFactSheet(balls, config);
   const inn = innings === 1 ? facts.scorecard.innings1 : facts.scorecard.innings2;
   const innBatters = facts.allBatters.filter((b) => b.innings === innings).sort((a, b) => b.runs - a.runs);
   const innBowlers = facts.allBowlers.filter((b) => b.innings === innings).sort((a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded);
@@ -987,7 +1101,7 @@ export async function generateInningsSummaryAsync(
   };
 
   let finalPayload = fallbackPayload;
-  if (!metrics.isViewerActive()) {
+  if (!isLlmAllowedForFeature("summary") || metrics.getActiveWsCount(matchId) <= 0) {
     metrics.incAiRequest("summary", "sleep");
   } else {
     const env = getEnv();
@@ -1054,37 +1168,4 @@ export async function generateInningsSummaryAsync(
       highlights: finalPayload.highlights,
     })
   );
-}
-
-export function rowToBallEvent(row: Record<string, unknown>): BallEvent {
-  const score = row.score_snapshot as BallEvent["score"];
-  const over = Number(row.over_number);
-  const ballInOver = Number(row.ball_in_over);
-  return {
-    seq: Number(row.seq),
-    matchId: String(row.match_id),
-    matchEpoch: Number(row.match_epoch),
-    innings: Number(row.innings) as 1 | 2,
-    over,
-    ballInOver,
-    overDisplay: over >= 1 ? formatOverDisplay(over, ballInOver) : (score?.overs ?? "0.0"),
-    isLegal: Boolean(row.is_legal),
-    striker: String(row.striker_name),
-    nonStriker: String(row.non_striker_name),
-    bowler: String(row.bowler_name),
-    runsOffBat: Number(row.runs_off_bat),
-    extraRuns: Number(row.extra_runs),
-    extraType: String(row.extra_type) as BallEvent["extraType"],
-    totalRuns: Number(row.total_runs),
-    isWicket: Boolean(row.is_wicket),
-    wicketType: row.wicket_type ? (String(row.wicket_type) as BallEvent["wicketType"]) : null,
-    dismissedBatter: row.dismissed_batter ? String(row.dismissed_batter) : null,
-    fielderName: row.fielder_name ? String(row.fielder_name) : null,
-    shotZone: row.shot_zone ? String(row.shot_zone) : null,
-    deliverySpeedKph: row.delivery_speed_kph != null ? Number(row.delivery_speed_kph) : null,
-    commentary: String(row.commentary ?? ""),
-    commentarySource: (row.commentary_source as BallEvent["commentarySource"]) ?? "fallback",
-    score,
-    createdAt: new Date(String(row.created_at)).toISOString(),
-  };
 }

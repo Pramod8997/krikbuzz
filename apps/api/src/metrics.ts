@@ -18,23 +18,37 @@ export class MetricsRegistry {
     tier2_llm: 0,
   };
   private lastRestPollAt = 0;
+  private readonly lastRestPollByMatch = new Map<string, number>();
 
-  touchRestPoll(): void {
-    this.lastRestPollAt = Date.now();
+  touchRestPoll(matchId?: string): void {
+    const now = Date.now();
+    this.lastRestPollAt = now;
+    if (matchId) {
+      this.lastRestPollByMatch.set(matchId, now);
+    }
   }
 
-  getActiveWsCount(): number {
+  getActiveWsCount(matchId?: string): number {
+    if (matchId) return this.wsActiveByMatch.get(matchId) ?? 0;
     let total = 0;
     for (const c of this.wsActiveByMatch.values()) total += c;
     return total;
   }
 
-  isViewerActive(): boolean {
+  isViewerActive(matchId?: string): boolean {
+    if (matchId) {
+      const last = this.lastRestPollByMatch.get(matchId) ?? 0;
+      return this.getActiveWsCount(matchId) > 0 || Date.now() - last < 45_000;
+    }
     return this.getActiveWsCount() > 0 || Date.now() - this.lastRestPollAt < 45_000;
   }
 
-  isSimDemandActive(): boolean {
-    // Only auto-advance balls while a WS viewer is watching or within 20s of an explicit API poll
+  isSimDemandActive(matchId?: string): boolean {
+    // Only auto-advance or run background AI for matches currently open by a WS viewer or explicit match view
+    if (matchId) {
+      const last = this.lastRestPollByMatch.get(matchId) ?? 0;
+      return this.getActiveWsCount(matchId) > 0 || Date.now() - last < 20_000;
+    }
     return this.getActiveWsCount() > 0 || Date.now() - this.lastRestPollAt < 20_000;
   }
 

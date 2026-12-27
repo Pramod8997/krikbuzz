@@ -6,6 +6,7 @@ process.env.USE_EMBEDDED_DB ??= process.env.DATABASE_URL ? "0" : "1";
 process.env.JWT_SECRET ??= "test-secret-key-min-32-characters-long";
 
 import { buildApp, type BuiltApp } from "../src/app.ts";
+import { loadEnv } from "../src/config/env.ts";
 
 let built: BuiltApp;
 let baseUrl: string;
@@ -429,5 +430,298 @@ describe("Frozen API & WebSocket contract tests", () => {
       body: JSON.stringify({ email: "admin@krikbuzz.live", password: process.env.ADMIN_SEED_PASSWORD ?? "Admin@1234" }),
     });
     assert.equal(lockedRes.status, 429);
+  });
+
+  it("supports multi-match CRUD, manual scoring, undo_ball, match_overs replay, and chat isolation", async () => {
+    // Clear lockout left by the preceding brute-force lockout test and use an isolated IP header for rate-limit separation
+    await built.redis.delCache("krikbuzz:auth:lock:admin@krikbuzz.live");
+    await built.redis.delCache("krikbuzz:auth:fail:admin@krikbuzz.live");
+
+    const clientIp = { "x-forwarded-for": "10.99.0.10" };
+    const fanSignup = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...clientIp },
+      body: JSON.stringify({ email: `multi-fan-${Date.now()}@example.com`, password: "Password123!", name: "Multi Fan" }),
+    });
+    assert.equal(fanSignup.status, 201);
+    const fanAuth = (await fanSignup.json()) as { token: string };
+
+    const adminLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...clientIp },
+      body: JSON.stringify({ email: "admin@krikbuzz.live", password: process.env.ADMIN_SEED_PASSWORD ?? "Admin@1234" }),
+    });
+    assert.equal(adminLogin.status, 200);
+    const adminAuth = (await adminLogin.json()) as { token: string };
+
+    const matchId = "eng-nz-contract";
+    const createPayload = {
+      id: matchId,
+      title: "England vs New Zealand T5",
+      teamA: "England",
+      teamB: "New Zealand",
+      teamAShort: "ENG",
+      teamBShort: "NZ",
+      formatOvers: 5,
+      status: "live",
+      autoSim: false,
+    };
+
+    // POST /api/matches: 401 unauthenticated, 403 non-admin, 201 admin
+    const unauthCreate = await fetch(`${baseUrl}/api/matches`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(createPayload),
+    });
+    assert.equal(unauthCreate.status, 401);
+
+    const fanCreate = await fetch(`${baseUrl}/api/matches`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${fanAuth.token}` },
+      body: JSON.stringify(createPayload),
+    });
+    assert.equal(fanCreate.status, 403);
+
+    const adminCreate = await fetch(`${baseUrl}/api/matches`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminAuth.token}` },
+      body: JSON.stringify(createPayload),
+    });
+    assert.equal(adminCreate.status, 201);
+    const createdBody = (await adminCreate.json()) as { match: { id: string; teamAShort: string; teamBShort: string; autoSim: boolean } };
+    assert.equal(createdBody.match.id, matchId);
+    assert.equal(createdBody.match.teamAShort, "ENG");
+    assert.equal(createdBody.match.teamBShort, "NZ");
+    assert.equal(createdBody.match.autoSim, false);
+
+    // PATCH /api/matches/:id (403 non-admin, 200 admin)
+    const fanPatch = await fetch(`${baseUrl}/api/matches/${matchId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${fanAuth.token}` },
+      body: JSON.stringify({ title: "Unauthorized Edit" }),
+    });
+    assert.equal(fanPatch.status, 403);
+
+    const adminPatch = await fetch(`${baseUrl}/api/matches/${matchId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminAuth.token}` },
+      body: JSON.stringify({ title: "England vs New Zealand Updated", status: "innings_break", autoSim: false }),
+    });
+    assert.equal(adminPatch.status, 200);
+    const patchBody = (await adminPatch.json()) as { ok: boolean; status: string; config: { title: string } };
+    assert.equal(patchBody.ok, true);
+    assert.equal(patchBody.status, "innings_break");
+    assert.equal(patchBody.config.title, "England vs New Zealand Updated");
+
+    const restoreLive = await fetch(`${baseUrl}/api/matches/${matchId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminAuth.token}` },
+      body: JSON.stringify({ status: "live" }),
+    });
+    assert.equal(restoreLive.status, 200);
+
+    // Manual step deliveries ("one", "two") -> match_overs replay via GET /api/matches/:id/balls?since=0
+    const stepOne = await fetch(`${baseUrl}/api/matches/${matchId}/simulate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminAuth.token}` },
+      body: JSON.stringify({ action: "step", forceEvent: "one" }),
+    });
+    assert.equal(stepOne.status, 200);
+    const stepOneBody = (await stepOne.json()) as {
+      ok: boolean;
+      ball: { seq: number; runsOffBat: number };
+      scorecard: { innings1: { runs: number; legalBalls: number; overs: string } };
+    };
+    assert.equal(stepOneBody.ok, true);
+    assert.equal(stepOneBody.ball.seq, 1);
+    assert.equal(stepOneBody.ball.runsOffBat, 1);
+    assert.equal(stepOneBody.scorecard.innings1.runs, 1);
+    assert.equal(stepOneBody.scorecard.innings1.overs, "0.1");
+
+    const stepTwo = await fetch(`${baseUrl}/api/matches/${matchId}/simulate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminAuth.token}` },
+      body: JSON.stringify({ action: "step", forceEvent: "two" }),
+    });
+    assert.equal(stepTwo.status, 200);
+    const stepTwoBody = (await stepTwo.json()) as {
+      ok: boolean;
+      ball: { seq: number; runsOffBat: number };
+      scorecard: { innings1: { runs: number; legalBalls: number; overs: string } };
+    };
+    assert.equal(stepTwoBody.ok, true);
+    assert.equal(stepTwoBody.ball.seq, 2);
+    assert.equal(stepTwoBody.ball.runsOffBat, 2);
+    assert.equal(stepTwoBody.scorecard.innings1.runs, 3);
+    assert.equal(stepTwoBody.scorecard.innings1.overs, "0.2");
+
+    // Verify match_overs table row and GET /api/matches/:id/balls?since=0 replay
+    const oversRows = await built.db.query<{ over_runs: number; balls: unknown }>(
+      `SELECT over_runs, balls FROM match_overs WHERE match_id = $1 AND match_epoch = 1 AND innings = 1 AND over_number = 1`,
+      [matchId]
+    );
+    assert.equal(oversRows.rows.length, 1);
+    assert.equal(Number(oversRows.rows[0].over_runs), 3);
+
+    const replayBeforeUndo = await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=0`);
+    assert.equal(replayBeforeUndo.status, 200);
+    const replayBeforeBody = (await replayBeforeUndo.json()) as { balls: Array<{ seq: number; runsOffBat: number }> };
+    assert.deepEqual(
+      replayBeforeBody.balls.map((b) => ({ seq: b.seq, runsOffBat: b.runsOffBat })),
+      [
+        { seq: 1, runsOffBat: 1 },
+        { seq: 2, runsOffBat: 2 },
+      ]
+    );
+
+    // Undo last ball -> reverts score to 1 (0.1) and match_overs replay has only seq 1
+    const undoRes = await fetch(`${baseUrl}/api/matches/${matchId}/simulate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${adminAuth.token}` },
+      body: JSON.stringify({ action: "undo_ball" }),
+    });
+    assert.equal(undoRes.status, 200);
+    const undoBody = (await undoRes.json()) as {
+      ok: boolean;
+      action: string;
+      scorecard: { lastSeq: number; innings1: { runs: number; legalBalls: number; overs: string } };
+    };
+    assert.equal(undoBody.ok, true);
+    assert.equal(undoBody.action, "undo_ball");
+    assert.equal(undoBody.scorecard.lastSeq, 1);
+    assert.equal(undoBody.scorecard.innings1.runs, 1);
+    assert.equal(undoBody.scorecard.innings1.overs, "0.1");
+
+    const replayAfterUndo = await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=0`);
+    assert.equal(replayAfterUndo.status, 200);
+    const replayAfterBody = (await replayAfterUndo.json()) as { balls: Array<{ seq: number; runsOffBat: number }> };
+    assert.deepEqual(
+      replayAfterBody.balls.map((b) => ({ seq: b.seq, runsOffBat: b.runsOffBat })),
+      [{ seq: 1, runsOffBat: 1 }]
+    );
+
+    // Match-wise chat isolation + admin single-message delete
+    const m2ChatRes = await fetch(`${baseUrl}/api/matches/${matchId}/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${fanAuth.token}` },
+      body: JSON.stringify({ text: "Isolated message for ENG vs NZ!" }),
+    });
+    assert.equal(m2ChatRes.status, 201);
+    const m2Msg = ((await m2ChatRes.json()) as { message: { id: string; matchId: string; text: string } }).message;
+    assert.equal(m2Msg.matchId, matchId);
+
+    const demoChatRes = await fetch(`${baseUrl}/api/matches/demo/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${fanAuth.token}` },
+      body: JSON.stringify({ text: "Isolated message for demo match!" }),
+    });
+    assert.equal(demoChatRes.status, 201);
+    const demoMsg = ((await demoChatRes.json()) as { message: { id: string; matchId: string; text: string } }).message;
+    assert.equal(demoMsg.matchId, "demo");
+
+    const getM2Chat = await fetch(`${baseUrl}/api/matches/${matchId}/chat?limit=50`);
+    assert.equal(getM2Chat.status, 200);
+    const m2Messages = ((await getM2Chat.json()) as { messages: Array<{ id: string; text: string }> }).messages;
+    assert.ok(m2Messages.some((m) => m.id === m2Msg.id));
+    assert.equal(m2Messages.some((m) => m.id === demoMsg.id), false);
+
+    const getDemoChat = await fetch(`${baseUrl}/api/matches/demo/chat?limit=50`);
+    assert.equal(getDemoChat.status, 200);
+    const demoMessages = ((await getDemoChat.json()) as { messages: Array<{ id: string; text: string }> }).messages;
+    assert.ok(demoMessages.some((m) => m.id === demoMsg.id));
+    assert.equal(demoMessages.some((m) => m.id === m2Msg.id), false);
+
+    // Admin DELETE /api/matches/:id/chat/:messageId (403 non-admin, 200 admin)
+    const fanDelChat = await fetch(`${baseUrl}/api/matches/${matchId}/chat/${m2Msg.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${fanAuth.token}` },
+    });
+    assert.equal(fanDelChat.status, 403);
+
+    const adminDelChat = await fetch(`${baseUrl}/api/matches/${matchId}/chat/${m2Msg.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${adminAuth.token}` },
+    });
+    assert.equal(adminDelChat.status, 200);
+    assert.deepEqual(await adminDelChat.json(), { ok: true, deletedId: m2Msg.id });
+
+    const getM2ChatAfterDel = await fetch(`${baseUrl}/api/matches/${matchId}/chat?limit=50`);
+    assert.equal(getM2ChatAfterDel.status, 200);
+    const m2AfterMessages = ((await getM2ChatAfterDel.json()) as { messages: Array<{ id: string }> }).messages;
+    assert.equal(m2AfterMessages.some((m) => m.id === m2Msg.id), false);
+
+    // Admin DELETE /api/matches/:id (403 non-admin, 200 admin)
+    const fanDelMatch = await fetch(`${baseUrl}/api/matches/${matchId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${fanAuth.token}` },
+    });
+    assert.equal(fanDelMatch.status, 403);
+
+    const adminDelMatch = await fetch(`${baseUrl}/api/matches/${matchId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${adminAuth.token}` },
+    });
+    assert.equal(adminDelMatch.status, 200);
+    assert.deepEqual(await adminDelMatch.json(), { ok: true, deletedId: matchId });
+
+    const deletedBalls = await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=0`);
+    assert.equal(deletedBalls.status, 404);
+  });
+});
+
+describe("Custom ADMIN_USERNAME login compatibility", () => {
+  it("allows admin login via custom ADMIN_USERNAME alongside admin@krikbuzz.live", async () => {
+    const customEnv = loadEnv({ ...process.env, ADMIN_USERNAME: "umpire_chief" });
+    const customBuilt = await buildApp({ startSimulator: false, env: customEnv });
+    try {
+      await customBuilt.app.listen({ port: 0, host: "127.0.0.1" });
+      const addr = customBuilt.app.server.address() as AddressInfo;
+      const customBaseUrl = `http://127.0.0.1:${addr.port}`;
+
+      await customBuilt.redis.delCache("krikbuzz:auth:lock:admin@krikbuzz.live");
+      await customBuilt.redis.delCache("krikbuzz:auth:fail:admin@krikbuzz.live");
+      await customBuilt.redis.delCache("krikbuzz:auth:lock:umpire_chief");
+      await customBuilt.redis.delCache("krikbuzz:auth:fail:umpire_chief");
+
+      const ipHdr = { "x-forwarded-for": "10.99.0.20" };
+      const adminPass = process.env.ADMIN_SEED_PASSWORD ?? "Admin@1234";
+
+      const usernameLogin = await fetch(`${customBaseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...ipHdr },
+        body: JSON.stringify({ email: "umpire_chief", password: adminPass }),
+      });
+      assert.equal(usernameLogin.status, 200);
+      const usernameBody = (await usernameLogin.json()) as { token: string; user: { email: string; role: string } };
+      assert.equal(usernameBody.user.role, "admin");
+      assert.equal(usernameBody.user.email, "admin@krikbuzz.live");
+
+      const meRes = await fetch(`${customBaseUrl}/api/auth/me`, {
+        headers: { authorization: `Bearer ${usernameBody.token}` },
+      });
+      assert.equal(meRes.status, 200);
+      const meBody = (await meRes.json()) as { user: { role: string } };
+      assert.equal(meBody.user.role, "admin");
+
+      const emailLogin = await fetch(`${customBaseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...ipHdr },
+        body: JSON.stringify({ email: "admin@krikbuzz.live", password: adminPass }),
+      });
+      assert.equal(emailLogin.status, 200);
+      const emailBody = (await emailLogin.json()) as { token: string; user: { email: string; role: string } };
+      assert.equal(emailBody.user.role, "admin");
+      assert.equal(emailBody.user.email, "admin@krikbuzz.live");
+
+      const badUserLogin = await fetch(`${customBaseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...ipHdr },
+        body: JSON.stringify({ email: "umpire_chief", password: "WrongPassword!" }),
+      });
+      assert.equal(badUserLogin.status, 401);
+    } finally {
+      await customBuilt.app.close();
+      loadEnv(process.env);
+    }
   });
 });

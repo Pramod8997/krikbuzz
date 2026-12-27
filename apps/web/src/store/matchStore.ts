@@ -7,7 +7,9 @@ import {
   type ChatMessagePayload,
   type InningsSummaryPayload,
   type LeaderboardEntry,
+  type MatchConfig,
   type MatchScorecard,
+  type MatchSummaryItem,
   type PredictionBucket,
   type Role,
   type WsServerEvent,
@@ -63,6 +65,8 @@ export interface OverResultToast {
 
 export interface MatchState {
   matchId: string;
+  matchConfig: MatchConfig;
+  matchesList: MatchSummaryItem[];
   matchEpoch: number;
   lastSeq: number;
   balls: BallEvent[];
@@ -81,7 +85,7 @@ export interface MatchState {
   overResultToast: OverResultToast | null;
   highlightedSeq: number | null;
   selectedOver: { innings: 1 | 2; overNumber: number } | null;
-  activeTab: "live" | "scorecard" | "predict" | "chat" | "ask";
+  activeTab: "matches" | "live" | "scorecard" | "predict" | "chat" | "ask";
   theme: ThemeMode;
   user: AuthUser | null;
   token: string | null;
@@ -106,6 +110,19 @@ function wsUrl(query: string): string {
 const THEME_KEY = "krikbuzz_theme";
 const AUTH_SESSION_KEY = "krikbuzz_auth";
 const AUTH_FAN_KEY = "krikbuzz_fan_auth";
+const ACTIVE_MATCH_KEY = "krikbuzz_active_match";
+
+function readInitialMatchId(): string {
+  try {
+    const param = new URLSearchParams(window.location.search).get("match");
+    if (param && /^[a-z0-9_-]{1,32}$/.test(param)) return param;
+    const saved = sessionStorage.getItem(ACTIVE_MATCH_KEY);
+    if (saved && /^[a-z0-9_-]{1,32}$/.test(saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return "demo";
+}
 
 function readInitialTheme(): ThemeMode {
   try {
@@ -119,12 +136,12 @@ function applyTheme(theme: ThemeMode) {
   if (typeof document !== "undefined") {
     document.documentElement.setAttribute("data-theme", theme);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", theme === "light" ? "#f6f5f0" : "#07090d");
+    if (meta) meta.setAttribute("content", theme === "light" ? "#f6f5f0" : "#05070b");
   }
   try {
     localStorage.setItem(THEME_KEY, theme);
   } catch {
-    // ignore storage errors
+    // ignore
   }
 }
 
@@ -132,7 +149,6 @@ function loadSessionAuth(): { user: AuthUser | null; token: string | null } {
   try {
     const sessRaw = sessionStorage.getItem(AUTH_SESSION_KEY);
     if (sessRaw) return JSON.parse(sessRaw) as { user: AuthUser; token: string };
-    // Keep fan session across refreshes/tabs; admins stay strictly in sessionStorage
     const fanRaw = localStorage.getItem(AUTH_FAN_KEY);
     if (fanRaw) return JSON.parse(fanRaw) as { user: AuthUser; token: string };
     return { user: null, token: null };
@@ -144,9 +160,12 @@ function loadSessionAuth(): { user: AuthUser | null; token: string | null } {
 const initialTheme = readInitialTheme();
 applyTheme(initialTheme);
 const initialAuth = loadSessionAuth();
+const initialMatchId = readInitialMatchId();
 
 let state: MatchState = {
-  matchId: "demo",
+  matchId: initialMatchId,
+  matchConfig: DEFAULT_DEMO_CONFIG,
+  matchesList: [],
   matchEpoch: 1,
   lastSeq: 0,
   balls: [],
@@ -209,6 +228,21 @@ function clearSocketTimers() {
   }
 }
 
+function closeActiveSocket() {
+  clearSocketTimers();
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  const stale = ws;
+  ws = null;
+  try {
+    stale?.close();
+  } catch {
+    // ignore
+  }
+}
+
 function sendPing(forceCheck = false) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     if (forceCheck && navigator.onLine) connectWs();
@@ -229,14 +263,7 @@ function sendPing(forceCheck = false) {
 }
 
 function forceReconnect() {
-  clearSocketTimers();
-  const stale = ws;
-  ws = null;
-  try {
-    stale?.close();
-  } catch {
-    // ignore close failures
-  }
+  closeActiveSocket();
   if (navigator.onLine) connectWs();
 }
 
@@ -275,13 +302,14 @@ function persistOffline() {
 }
 
 function mergeBall(ball: BallEvent) {
+  if (ball.matchId !== state.matchId) return;
   if (ball.matchEpoch !== state.matchEpoch) {
     const balls = [ball];
     emit({
       matchEpoch: ball.matchEpoch,
       lastSeq: ball.seq,
       balls,
-      scorecard: reduceMatchState(DEFAULT_DEMO_CONFIG, balls),
+      scorecard: reduceMatchState(state.matchConfig, balls),
       inningsSummaries: [],
       myPredictions: [],
       selectedOver: null,
@@ -292,7 +320,7 @@ function mergeBall(ball: BallEvent) {
   }
   if (state.balls.some((b) => b.seq === ball.seq)) return;
   const balls = [...state.balls, ball].sort((a, b) => a.seq - b.seq);
-  const scorecard = reduceMatchState(DEFAULT_DEMO_CONFIG, balls);
+  const scorecard = reduceMatchState(state.matchConfig, balls);
   const announcement = `${ball.overDisplay} overs: ${ball.commentary}`;
   const wicketAnnouncement = ball.isWicket
     ? `Wicket! ${ball.dismissedBatter ?? ball.striker} is out.`
@@ -315,7 +343,8 @@ function connectWs() {
   }
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 
-  const url = wsUrl(`matchId=demo&since=${state.lastSeq}&epoch=${state.matchEpoch}`);
+  const targetMatchId = state.matchId;
+  const url = wsUrl(`matchId=${encodeURIComponent(targetMatchId)}&since=${state.lastSeq}&epoch=${state.matchEpoch}`);
   const socket = new WebSocket(url);
   ws = socket;
   emit({
@@ -325,7 +354,6 @@ function connectWs() {
 
   socket.onopen = () => {
     if (ws !== socket) return;
-    // Reset backoff only after socket remains open >= 5s
     openStableTimer = window.setTimeout(() => {
       reconnectAttempts = 0;
     }, 5000);
@@ -334,7 +362,7 @@ function connectWs() {
   };
 
   socket.onmessage = (ev) => {
-    if (ws !== socket) return;
+    if (ws !== socket || state.matchId !== targetMatchId) return;
     let msg: WsServerEvent;
     try {
       msg = JSON.parse(String(ev.data)) as WsServerEvent;
@@ -364,7 +392,7 @@ function connectWs() {
           matchEpoch: epoch,
           lastSeq: 0,
           balls: [],
-          scorecard: reduceMatchState(DEFAULT_DEMO_CONFIG, []),
+          scorecard: reduceMatchState(state.matchConfig, []),
           inningsSummaries: [],
           myPredictions: [],
         });
@@ -395,8 +423,14 @@ function connectWs() {
     }
 
     if (msg.type === "scorecard_sync") {
+      const trimmedBalls =
+        msg.scorecard.lastSeq < state.lastSeq
+          ? state.balls.filter((b) => b.seq <= msg.scorecard.lastSeq)
+          : state.balls;
       emit({
         matchEpoch: msg.matchEpoch,
+        lastSeq: msg.scorecard.lastSeq,
+        balls: trimmedBalls,
         scorecard: msg.scorecard,
         inningsSummaries: msg.inningsSummaries,
         hasInitiallyLoaded: true,
@@ -436,9 +470,32 @@ function connectWs() {
     }
 
     if (msg.type === "chat") {
-      if (!state.chatMessages.some((m) => m.id === msg.message.id)) {
+      if (msg.message.matchId === state.matchId && !state.chatMessages.some((m) => m.id === msg.message.id)) {
         emit({ chatMessages: [...state.chatMessages.slice(-99), msg.message] });
       }
+      return;
+    }
+
+    if (msg.type === "chat_deleted") {
+      if (msg.matchId !== state.matchId) return;
+      emit({
+        chatMessages: msg.messageId ? state.chatMessages.filter((m) => m.id !== msg.messageId) : [],
+      });
+      return;
+    }
+
+    if (msg.type === "match_updated") {
+      void matchActions.refreshMatchesList();
+      return;
+    }
+
+    if (msg.type === "match_deleted") {
+      void matchActions.refreshMatchesList().then(() => {
+        if (state.matchId === msg.matchId) {
+          const fallback = state.matchesList.find((m) => m.id !== msg.matchId)?.id ?? "demo";
+          void matchActions.selectMatch(fallback);
+        }
+      });
       return;
     }
 
@@ -460,7 +517,7 @@ function connectWs() {
         matchEpoch: msg.newEpoch,
         lastSeq: 0,
         balls: [],
-        scorecard: reduceMatchState(DEFAULT_DEMO_CONFIG, []),
+        scorecard: reduceMatchState(state.matchConfig, []),
         inningsSummaries: [],
         myPredictions: [],
         awayRecap: null,
@@ -468,7 +525,6 @@ function connectWs() {
         highlightedSeq: null,
         lastEventBanner: null,
       });
-      void clearPrivateState();
       persistOffline();
       return;
     }
@@ -521,7 +577,12 @@ function connectWs() {
       return;
     }
 
-    // 1001 (edge restart / graceful server deploy): reconnect cleanly with zero error flash
+    // If match was deleted/not found (4004), switch cleanly to demo instead of spin-looping
+    if (ev.code === 4004 && state.matchId !== "demo") {
+      void matchActions.selectMatch("demo");
+      return;
+    }
+
     const isGraceful = ev.code === 1001;
     emit({
       connectionStatus: isGraceful ? "connecting" : "reconnecting",
@@ -539,13 +600,13 @@ export async function initMatchStore(): Promise<void> {
   if (initialized) return;
   initialized = true;
 
-  const cached = await loadOfflineSnapshot();
+  const cached = await loadOfflineSnapshot(state.matchId);
   if (cached && cached.balls.length > 0) {
     emit({
       matchEpoch: cached.matchEpoch,
       lastSeq: cached.lastSeq,
       balls: cached.balls,
-      scorecard: reduceMatchState(DEFAULT_DEMO_CONFIG, cached.balls),
+      scorecard: reduceMatchState(state.matchConfig, cached.balls),
       leaderboard: cached.leaderboard,
       inningsSummaries: cached.inningsSummaries,
       offlineSavedAt: cached.savedAt,
@@ -554,7 +615,7 @@ export async function initMatchStore(): Promise<void> {
   }
 
   if (state.user) {
-    const priv = await loadPrivateState(state.user.id, state.matchEpoch);
+    const priv = await loadPrivateState(state.user.id, state.matchEpoch, state.matchId);
     if (priv) emit({ myPredictions: priv.predictions });
   }
 
@@ -579,13 +640,10 @@ export async function initMatchStore(): Promise<void> {
     if (ws?.readyState === WebSocket.OPEN) {
       sendPing(true);
     } else {
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      connectWs();
+      forceReconnect();
     }
     void refreshSideData();
+    void matchActions.refreshMatchesList();
   });
 
   window.addEventListener("offline", () => {
@@ -599,15 +657,14 @@ export async function initMatchStore(): Promise<void> {
       if (ws?.readyState === WebSocket.OPEN) {
         sendPing(true);
       } else {
-        if (reconnectTimer !== null) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        connectWs();
+        forceReconnect();
       }
     }
   });
 
+  if (navigator.onLine) {
+    await matchActions.refreshMatchesList();
+  }
   connectWs();
   if (navigator.onLine) {
     void refreshSideData();
@@ -615,13 +672,15 @@ export async function initMatchStore(): Promise<void> {
 }
 
 async function refreshSideData() {
+  const targetMatchId = state.matchId;
   try {
     const [chatRes, lbRes] = await Promise.all([
-      fetch(apiUrl("/api/matches/demo/chat?limit=50")),
-      fetch(apiUrl("/api/matches/demo/leaderboard"), {
+      fetch(apiUrl(`/api/matches/${targetMatchId}/chat?limit=50`)),
+      fetch(apiUrl(`/api/matches/${targetMatchId}/leaderboard`), {
         headers: state.token ? { authorization: `Bearer ${state.token}` } : {},
       }),
     ]);
+    if (state.matchId !== targetMatchId) return;
     if (chatRes.ok) {
       const data = (await chatRes.json()) as { messages: ChatMessagePayload[] };
       emit({ chatMessages: data.messages });
@@ -632,21 +691,22 @@ async function refreshSideData() {
     }
     if (state.token) await refreshMyPredictions();
   } catch {
-    // Offline or transient failure handled gracefully
+    // Graceful offline handling
   }
 }
 
 export async function refreshMyPredictions() {
   if (!state.token) return;
+  const targetMatchId = state.matchId;
   try {
-    const res = await fetch(apiUrl("/api/matches/demo/predictions/me"), {
+    const res = await fetch(apiUrl(`/api/matches/${targetMatchId}/predictions/me`), {
       headers: { authorization: `Bearer ${state.token}` },
     });
     if (res.status === 401) {
       matchActions.clearAuthLocal();
       return;
     }
-    if (res.ok) {
+    if (res.ok && state.matchId === targetMatchId) {
       const data = (await res.json()) as { predictions: UserPrediction[] };
       const postPoints = data.predictions.reduce((sum, p) => sum + (p.pointsAwarded ?? 0), 0);
       const nextRecap =
@@ -657,6 +717,7 @@ export async function refreshMyPredictions() {
       if (state.user) {
         void savePrivateState({
           userId: state.user.id,
+          matchId: targetMatchId,
           matchEpoch: state.matchEpoch,
           predictions: data.predictions,
         });
@@ -675,6 +736,86 @@ export const matchActions = {
   },
   setTab(activeTab: MatchState["activeTab"]) {
     emit({ activeTab });
+  },
+  async refreshMatchesList(): Promise<MatchSummaryItem[]> {
+    try {
+      const res = await fetch(apiUrl("/api/matches"));
+      if (!res.ok) return state.matchesList;
+      const body = (await res.json()) as { matches: MatchSummaryItem[] };
+      const matchesList = body.matches ?? [];
+      const cur = matchesList.find((m) => m.id === state.matchId);
+      if (cur) {
+        emit({ matchesList, matchConfig: cur.config ?? state.matchConfig });
+      } else if (matchesList.length > 0 && !matchesList.some((m) => m.id === state.matchId)) {
+        const first = matchesList[0];
+        emit({ matchesList, matchConfig: first.config ?? DEFAULT_DEMO_CONFIG });
+      } else {
+        emit({ matchesList });
+      }
+      return matchesList;
+    } catch {
+      return state.matchesList;
+    }
+  },
+  async selectMatch(nextMatchId: string) {
+    if (!nextMatchId) return;
+    if (nextMatchId === state.matchId && ws?.readyState === WebSocket.OPEN) {
+      emit({ activeTab: "live" });
+      return;
+    }
+    try {
+      sessionStorage.setItem(ACTIVE_MATCH_KEY, nextMatchId);
+    } catch {
+      // ignore
+    }
+
+    closeActiveSocket();
+    hadDisconnectedWithBalls = false;
+    reconnectAttempts = 0;
+    inReplay = false;
+    replayedBuffer = [];
+
+    const meta = state.matchesList.find((m) => m.id === nextMatchId);
+    const config = meta?.config ?? DEFAULT_DEMO_CONFIG;
+    const cached = await loadOfflineSnapshot(nextMatchId);
+
+    const initEpoch = cached?.matchEpoch ?? meta?.matchEpoch ?? 1;
+    const initBalls = cached?.balls ?? [];
+    const initSeq = cached?.lastSeq ?? 0;
+    const initScorecard =
+      initBalls.length > 0
+        ? reduceMatchState(config, initBalls)
+        : meta?.scorecard ?? reduceMatchState(config, []);
+
+    emit({
+      matchId: nextMatchId,
+      matchConfig: config,
+      matchEpoch: initEpoch,
+      lastSeq: initSeq,
+      balls: initBalls,
+      scorecard: initScorecard,
+      leaderboard: cached?.leaderboard ?? [],
+      inningsSummaries: cached?.inningsSummaries ?? [],
+      chatMessages: [],
+      myPredictions: [],
+      highlightedSeq: null,
+      selectedOver: null,
+      awayRecap: null,
+      lastEventBanner: null,
+      overResultToast: null,
+      activeTab: "live",
+      hasInitiallyLoaded: initBalls.length > 0 || Boolean(meta),
+    });
+
+    if (state.user) {
+      const priv = await loadPrivateState(state.user.id, initEpoch, nextMatchId);
+      if (priv) emit({ myPredictions: priv.predictions });
+    }
+
+    connectWs();
+    if (navigator.onLine) {
+      void refreshSideData();
+    }
   },
   jumpToSeq(seq: number) {
     emit({ activeTab: "live", highlightedSeq: seq, selectedOver: null });
@@ -750,7 +891,7 @@ export const matchActions = {
       });
     }
     try {
-      const res = await fetch(apiUrl("/api/matches/demo/predictions"), {
+      const res = await fetch(apiUrl(`/api/matches/${state.matchId}/predictions`), {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -770,7 +911,7 @@ export const matchActions = {
     }
   },
   async sendChat(text: string): Promise<ChatMessagePayload> {
-    const res = await fetch(apiUrl("/api/matches/demo/chat"), {
+    const res = await fetch(apiUrl(`/api/matches/${state.matchId}/chat`), {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -797,7 +938,7 @@ export const matchActions = {
     return body.message!;
   },
   async askMatch(question: string): Promise<AskResponse> {
-    const res = await fetch(apiUrl("/api/matches/demo/ask"), {
+    const res = await fetch(apiUrl(`/api/matches/${state.matchId}/ask`), {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -811,16 +952,107 @@ export const matchActions = {
     }
     return (await res.json()) as AskResponse;
   },
-  async adminSimulateStep(forceEvent?: "four" | "six" | "wicket" | "wide" | "no_ball") {
-    const res = await fetch(apiUrl("/api/matches/demo/simulate"), {
+  async createMatch(input: {
+    title: string;
+    teamA: string;
+    teamB: string;
+    teamAShort: string;
+    teamBShort: string;
+    formatOvers: number;
+    status: "scheduled" | "live";
+    autoSim: boolean;
+  }): Promise<MatchSummaryItem> {
+    const res = await fetch(apiUrl("/api/matches"), {
       method: "POST",
       headers: {
         "content-type": "application/json",
         ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
       },
-      body: JSON.stringify(forceEvent ? { forceEvent } : {}),
+      body: JSON.stringify(input),
     });
-    if (!res.ok) throw new Error("Admin simulate failed");
+    const body = (await res.json()) as { match?: MatchSummaryItem; message?: string };
+    if (!res.ok || !body.match) {
+      throw new Error(body.message || "Failed to create match");
+    }
+    await matchActions.refreshMatchesList();
+    await matchActions.selectMatch(body.match.id);
+    return body.match;
+  },
+  async updateMatch(
+    targetId: string,
+    patch: Partial<{
+      title: string;
+      status: "scheduled" | "live" | "innings_break" | "completed";
+      autoSim: boolean;
+      formatOvers: number;
+    }>
+  ) {
+    const res = await fetch(apiUrl(`/api/matches/${targetId}`), {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
+      },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { message?: string };
+      throw new Error(body.message || "Match update failed");
+    }
+    await matchActions.refreshMatchesList();
+  },
+  async deleteMatch(targetId: string) {
+    const res = await fetch(apiUrl(`/api/matches/${targetId}`), {
+      method: "DELETE",
+      headers: {
+        ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
+      },
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { message?: string };
+      throw new Error(body.message || "Match delete failed");
+    }
+    await matchActions.refreshMatchesList();
+    if (state.matchId === targetId) {
+      const nextId = state.matchesList.find((m) => m.id !== targetId)?.id ?? "demo";
+      await matchActions.selectMatch(nextId);
+    }
+  },
+  async adminSimulate(payload: {
+    action?: "step" | "pause" | "resume" | "reset" | "set_speed" | "undo_ball";
+    forceEvent?: "zero" | "one" | "two" | "three" | "four" | "six" | "wicket" | "wide" | "no_ball";
+    autoSim?: boolean;
+  }) {
+    const res = await fetch(apiUrl(`/api/matches/${state.matchId}/simulate`), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("Admin simulation command failed");
+    void matchActions.refreshMatchesList();
+  },
+  async adminDeleteChatMessage(messageId: string) {
+    const res = await fetch(apiUrl(`/api/matches/${state.matchId}/chat/${messageId}`), {
+      method: "DELETE",
+      headers: {
+        ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
+      },
+    });
+    if (!res.ok) throw new Error("Could not delete message");
+    emit({ chatMessages: state.chatMessages.filter((m) => m.id !== messageId) });
+  },
+  async adminClearChat() {
+    const res = await fetch(apiUrl(`/api/matches/${state.matchId}/chat`), {
+      method: "DELETE",
+      headers: {
+        ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
+      },
+    });
+    if (!res.ok) throw new Error("Could not clear chat");
+    emit({ chatMessages: [] });
   },
 };
 
