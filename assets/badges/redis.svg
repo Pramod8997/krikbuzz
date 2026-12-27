@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="172" height="20" role="img" aria-label="Redis: 7 Pub/Sub &amp; Lua">
+  <title>Redis: 7 Pub/Sub &amp; Lua</title>
+  <rect width="62" height="20" fill="#555555"/>
+  <rect x="62" width="110" height="20" fill="#DC382D"/>
+  <g transform="translate(14,10)" fill="#ffffff">
+    <polygon points="0,-5 5,-2.2 0,.6 -5,-2.2"/>
+    <polygon points="0,-1 5,1.8 0,4.6 -5,1.8" fill-opacity="0.72"/>
+  </g>
+  <text x="41" y="14" fill="#ffffff" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">Redis</text>
+  <text x="117" y="14" fill="#ffffff" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" font-weight="700" text-anchor="middle">7 Pub/Sub &amp; Lua</text>
+</svg>

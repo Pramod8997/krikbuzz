@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="20" role="img" aria-label="Fastify: v5">
+  <title>Fastify: v5</title>
+  <rect width="68" height="20" fill="#555555"/>
+  <rect x="68" width="28" height="20" fill="#1E293B"/>
+  <path d="M15.5 4.5 9.5 11h4l-1 4.5 6-6.5h-4l1-4.5z" fill="#ffffff"/>
+  <text x="45" y="14" fill="#ffffff" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">Fastify</text>
+  <text x="82" y="14" fill="#ffffff" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" font-weight="700" text-anchor="middle">v5</text>
+</svg>

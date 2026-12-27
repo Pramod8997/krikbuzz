@@ -1,11 +1,11 @@
 # Krikbuzz Live — Real-Time AI Cricket Match Centre
 
-![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![Fastify](https://img.shields.io/badge/Fastify-v5-000000?style=flat-square&logo=fastify&logoColor=white)
-![React](https://img.shields.io/badge/React-19-149ECA?style=flat-square&logo=react&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20JSONB-336791?style=flat-square&logo=postgresql&logoColor=white)
-![Redis](https://img.shields.io/badge/Redis-7%20Pub%2FSub%20%26%20Lua-DC382D?style=flat-square&logo=redis&logoColor=white)
-![Playwright](https://img.shields.io/badge/Playwright-Chrome%20E2E-2EAD33?style=flat-square&logo=playwright&logoColor=white)
+![TypeScript](./assets/badges/typescript.svg)
+![Fastify](./assets/badges/fastify.svg)
+![React](./assets/badges/react.svg)
+![PostgreSQL](./assets/badges/postgresql.svg)
+![Redis](./assets/badges/redis.svg)
+![Playwright](./assets/badges/playwright.svg)
 
 > **Live Production App:** [krikbuzz-live-mu-ten.vercel.app](https://krikbuzz-live-mu-ten.vercel.app)  
 > **Live API Health:** [krikbuzz-api-dq0d.onrender.com/api/health](https://krikbuzz-api-dq0d.onrender.com/api/health)  
@@ -23,7 +23,7 @@
 | ![Desktop Command Theatre](./assets/screenshots/desktop-command-theatre.png) | ![Desktop Ask AI](./assets/screenshots/desktop-ask-ai.png) |
 
 ### Multi-Match Hub & Role-Gated Admin Console
-| Multi-Match Hub (`IND vs AUS`, `ENG vs NZ`) | Admin Live Scoring Keypad (`0..6, W, Wd, Nb, Undo`) |
+| Multi-Match Hub (`IND vs AUS`, `ENG vs NZ`, `SA vs PAK`) | Admin Live Scoring Keypad (`0..6, W, Wd, Nb, Undo`) |
 |---|---|
 | ![Matches Hub](./assets/screenshots/desktop-matches-hub.png) | ![Admin Command Console](./assets/screenshots/desktop-admin-console.png) |
 
@@ -37,9 +37,9 @@
 ## Why Krikbuzz Live Stands Out
 
 - **Zero-Loss Real-Time Streaming:** WebSocket hub uses a strict **Buffer-Replay-Drain** state machine backed by Redis Sorted Sets (`ZRANGEBYSCORE`, 500-ball ring buffer), `singleFlight` cache-miss coalescing, heartbeat ping/pong (`15s`/`2.5s`), full-jitter backoff, and offline IndexedDB catch-up (*"While You Were Away"* delta modal).
-- **Multi-Match Support & Per-Match AI Isolation:** Admins can create, edit, pause/resume, manually score, undo deliveries, and delete multiple fixtures. Active viewers and REST demand are tracked **per `matchId`**—background matches never touch Gemini APIs or generate idle DB churn.
+- **Concurrent Multi-Match Streaming & Gemini Isolation:** Seeds three live fixtures (`IND vs AUS`, `ENG vs NZ`, `SA vs PAK`) plus custom Admin matches streaming simultaneously in the top **Live Channels Strip** when viewers are active (`metrics.isSimDemandActive()`), while keeping background commentary local (`AI_COMMENTARY_MODE=off`) so Gemini tokens are only spent on explicit open-match interactions.
 - **Over-by-Over JSONB Array Storage (`match_overs`):** Instead of bloating PostgreSQL/Supabase with hundreds of individual ball rows per match, deliveries append atomically inside compact over arrays (`PRIMARY KEY (match_id, match_epoch, innings, over_number)`), cutting storage footprint by ~6x–8x while preserving strict transactional `seq` ordering and pre-over prediction locks.
-- **Zero-Token Multi-Variant Templates + Smart Deterministic Ask:** Live commentary rotates 6–8 dynamic broadcast templates locally (`AI_COMMENTARY_MODE=off` default), routine friendly banter fast-passes Tier-1 moderation (`0` LLM tokens) while blocking profanity/leetspeak/regional slurs (`422`), and common fan questions (`"stats"`, `"what is bowler's name"`, `"who is batting"`, `"highest over"`) answer deterministically in milliseconds while complex queries escalate safely through a 4-gate numeric-verified Gemini pipeline.
+- **Two-Tier Chat Moderation & Smart Deterministic Ask:** Live commentary rotates 6–8 dynamic broadcast templates locally, Tier-1 moderation deterministically blocks wildcard-censored profanity (`f*ck`, `s**t`), stretched characters, leetspeak, sexual harassment, and regional slurs (`422`) with zero tokens before escalating non-lexicon messages to Redis-cached Tier-2 Gemini classification (`LLM_MODE=ask_only`), and common fan questions (`"stats"`, `"what is bowler's name"`, `"who is batting"`, `"highest over"`) answer deterministically in milliseconds while complex queries run through a 4-gate numeric-verified Gemini pipeline.
 - **Zero-Overlap Adaptive RWD & Strict Admin Hiding:** Both mobile and laptop viewports lock to `100dvh` (`h-dvh flex flex-col overflow-hidden`) so the Last Ball list never piles down the page (capped at 10 recent balls with an on-demand expand toggle), in-flow bottom navigation never covers inputs, and Admin controls (`Admin Console`, match CRUD, message delete) never render in the DOM for guests or fans.
 - **Match-Isolated Persistent Fan Chat:** Messages persist per `match_id` across match epoch resets, cache cleanly in Redis (`krikbuzz:cache:chat:<matchId>`), rate-limit via atomic Redis Lua sliding windows (`5 msgs / 10s`), and clear cleanly when switching or deleting matches.
 
@@ -73,7 +73,9 @@ For sequence diagrams, database lock strategies, guardrail mechanics, and 100k-v
 ├── infra/cloudflare-worker/ # Optional Cloudflare Edge router + WebSocket passthrough + security blocks
 ├── nginx/                   # Reverse proxy config (least_conn, rate/conn limits, header hardening)
 ├── scripts/                 # Zero-emoji/secret lint guard & 50-client WS load/reconnect stress test
-├── assets/screenshots/      # Verified mobile & desktop UI captures
+├── assets/
+│   ├── badges/              # Local zero-dependency SVG status badges
+│   └── screenshots/         # Verified mobile & desktop UI captures
 ├── render.yaml              # Render Blueprint (API + Key Value)
 ├── docker-compose.yml       # Dual-instance API + Nginx + PostgreSQL 16 + Redis 7 (+ optional Cloudflared)
 ├── ARCHITECTURE.md          # Complete technical architecture & scaling design
@@ -121,7 +123,7 @@ See [`.env.example`](./.env.example) for the complete template:
 | `ADMIN_USERNAME` | *(optional)* | Custom non-email Admin login ID mapped alongside `admin@krikbuzz.live`. |
 | `ADMIN_SEED_PASSWORD` | `Admin@1234` | Password synced to the seeded admin account on migration/startup. |
 | `GOOGLE_CLIENT_ID` | *(optional)* | Enables `POST /api/auth/google` verified ID-token sign-in when configured. |
-| `LLM_MODE` | `ask_only` | AI kill switch: `ask_only` \| `full` \| `deterministic_only`. |
+| `LLM_MODE` | `ask_only` | AI kill switch: `ask_only` (Ask AI + Tier-2 moderation) \| `full` \| `deterministic_only`. |
 | `AI_COMMENTARY_MODE` | `off` | Controls per-ball LLM enrichment: `off` (zero-token templates) \| `events_only` \| `all`. |
 | `GEMINI_API_KEY` | *(optional)* | Gemini key used solely for guarded complex QA on active matches. |
 | `GEMINI_QA_MODEL` | `gemini-3.5-flash-lite` | Fast low-token Gemini model for grounded complex match Q&A. |
@@ -136,10 +138,10 @@ All suites run automatically in [`.github/workflows/ci.yml`](./.github/workflows
 | Check | Command | Verified Result |
 |---|---|---|
 | **Static Types & Lint** | `corepack pnpm typecheck && corepack pnpm lint` | Passed (`shared`, `api`, `web`; zero Unicode emojis, zero client secrets) |
-| **Production Bundle** | `corepack pnpm build` | Main `index` entry `17.78 kB` gzip (`react-vendor` + `shared` + `index` + CSS `~115 kB` total) |
-| **Unit Suite** | `corepack pnpm test:unit` | **16/16 passed** (cricket reducer, varied commentary bank, Ask intents, moderation, SSRF, env guards) |
-| **Contract Suite** | `corepack pnpm test:contract` | **4/4 passed** (frozen endpoints, CORS `PATCH`/`DELETE`, `match_overs` array replay, custom Admin ID, chat isolation) |
-| **WS Load & Reconnect** | `corepack pnpm test:load` | **50 clients x 20 balls, 15 mid-stream reconnects, 0 gaps/dups** (`p50=14ms`, `p95=29ms`, `max=37ms`) |
+| **Production Bundle** | `corepack pnpm build` | Main `index` entry `18.08 kB` gzip (`react-vendor` + `shared` + `index` + CSS `~110 kB` total) |
+| **Unit Suite** | `corepack pnpm test:unit` | **17/17 passed** (cricket reducer, varied commentary bank, Ask intents, wildcard/regional moderation, SSRF, env guards) |
+| **Contract Suite** | `corepack pnpm test:contract` | **5/5 passed** (frozen endpoints, CORS `PATCH`/`DELETE`, `match_overs` array replay, 3-match concurrent sim, custom Admin ID, chat isolation) |
+| **WS Load & Reconnect** | `corepack pnpm test:load` | **50 clients x 20 balls, 15 mid-stream reconnects, 0 gaps/dups** (`p50=12ms`, `p95=17ms`, `max=19ms`) |
 | **Chrome E2E Suite** | `PW_CHANNEL=chrome corepack pnpm test:e2e` | **3/3 passed live** (Mobile `390x844` non-overlap + offline recap, Desktop `1280x800` Theatre + Ask, Admin Match CRUD + Chat isolation) |
 
 ---
