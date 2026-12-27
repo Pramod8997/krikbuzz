@@ -101,7 +101,7 @@ export function HeroScoreStage({ compact = false }: { compact?: boolean }) {
       {/* Top Broadcast Meta + Reserved Event Ribbon Slot (CLS = 0) */}
       <div className="mb-1 flex h-5 items-center justify-between gap-2">
         <span className="truncate text-[11px] font-semibold uppercase tracking-[0.07em] text-text-muted">
-          {inn.battingTeam} vs {inn.bowlingTeam} · {scorecard.title}
+          {scorecard.title || `${inn.battingTeam} vs ${inn.bowlingTeam}`}
         </span>
 
         {lastEventBanner ? (

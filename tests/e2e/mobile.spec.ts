@@ -119,9 +119,10 @@ test("Mobile 390x844 full fan journey, zero-overlap layout, and offline airplane
     expect(chatInputBox!.y + chatInputBox!.height).toBeLessThanOrEqual(navBoxChat!.y + 1);
     expect(chatSendBox!.y + chatSendBox!.height).toBeLessThanOrEqual(navBoxChat!.y + 1);
 
-    await chatInput.fill("What a glorious drive!");
+    const mobileChatText = `What a glorious drive ${Date.now()}!`;
+    await chatInput.fill(mobileChatText);
     await chatSendBtn.click();
-    await expect(mobileMain.getByText("What a glorious drive!")).toBeVisible();
+    await expect(mobileMain.getByText(mobileChatText)).toBeVisible();
     await snap(page, "mobile-chat.png");
 
     await chatInput.fill("stfu u id1ot");

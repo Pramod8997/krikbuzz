@@ -683,7 +683,9 @@ async function refreshSideData() {
     if (state.matchId !== targetMatchId) return;
     if (chatRes.ok) {
       const data = (await chatRes.json()) as { messages: ChatMessagePayload[] };
-      emit({ chatMessages: data.messages });
+      const seen = new Set(data.messages.map((m) => m.id));
+      const extras = state.chatMessages.filter((m) => m.matchId === targetMatchId && !seen.has(m.id));
+      emit({ chatMessages: [...data.messages, ...extras].slice(-100) });
     }
     if (lbRes.ok) {
       const data = (await lbRes.json()) as { leaderboard: LeaderboardEntry[] };
@@ -935,7 +937,11 @@ export const matchActions = {
       err.retryAfterSec = body.retryAfterSec;
       throw err;
     }
-    return body.message!;
+    const sent = body.message!;
+    if (sent.matchId === state.matchId && !state.chatMessages.some((m) => m.id === sent.id)) {
+      emit({ chatMessages: [...state.chatMessages.slice(-99), sent] });
+    }
+    return sent;
   },
   async askMatch(question: string): Promise<AskResponse> {
     const res = await fetch(apiUrl(`/api/matches/${state.matchId}/ask`), {
