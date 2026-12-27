@@ -69,6 +69,10 @@ export async function registerApiRoutes(
   }
 
   // 1. Health & Internal Metrics
+  app.get("/api/ping", async () => {
+    return { status: "ok", instance: instanceId, ts: Date.now() };
+  });
+
   app.get("/api/health", async (_req, reply) => {
     const [dbOk, redisOk] = await Promise.all([
       db.ping().catch(() => false),

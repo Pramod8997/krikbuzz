@@ -1,0 +1,26 @@
+name: Keep-Alive Trigger
+
+on:
+  schedule:
+    # Staggered every 10 minutes as a backup to Supabase pg_cron (15-min Render free idle threshold)
+    - cron: "5,15,25,35,45,55 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping-services:
+    name: Wake & Verify Live API and Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping Render API health endpoint
+        env:
+          API_HEALTH_URL: ${{ vars.KEEP_ALIVE_URL || 'https://krikbuzz-api-dq0d.onrender.com/api/health' }}
+          WEB_URL: ${{ vars.KEEP_ALIVE_WEB_URL || 'https://krikbuzz-live-mu-ten.vercel.app' }}
+        run: |
+          echo "Checking API health: $API_HEALTH_URL"
+          curl --fail --silent --show-error --retry 3 --retry-delay 5 --max-time 60 "$API_HEALTH_URL"
+          echo ""
+          echo "Checking Web frontend: $WEB_URL"
+          code=$(curl --silent --output /dev/null --write-out "%{http_code}" --max-time 20 "$WEB_URL")
+          echo "Frontend HTTP $code"
+          test "$code" = "200"

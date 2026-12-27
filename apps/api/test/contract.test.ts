@@ -38,6 +38,11 @@ describe("Frozen API & WebSocket contract tests", () => {
   });
 
   it("enforces frozen auth, predictions, chat, ask, push SSRF, logout revocation, metrics, and WS contracts", async () => {
+    const pingRes = await fetch(`${baseUrl}/api/ping`);
+    assert.equal(pingRes.status, 200);
+    const pingBody = (await pingRes.json()) as { status: string };
+    assert.equal(pingBody.status, "ok");
+
     const signupRes = await fetch(`${baseUrl}/api/auth/signup`, {
       method: "POST",
       headers: { "content-type": "application/json" },

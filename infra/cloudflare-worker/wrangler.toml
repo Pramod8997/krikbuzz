@@ -5,3 +5,6 @@ compatibility_date = "2026-01-01"
 [vars]
 BACKEND_ORIGIN = "https://origin.krikbuzz.example.com"
 VERCEL_ORIGIN = "https://krikbuzz-live.vercel.app"
+
+[triggers]
+crons = ["*/10 * * * *"]

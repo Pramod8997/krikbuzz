@@ -74,4 +74,10 @@ export default {
 
     return fetch(targetUrl.toString(), init);
   },
+
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    if (!env.BACKEND_ORIGIN) return;
+    const healthUrl = new URL("/api/health", env.BACKEND_ORIGIN).toString();
+    await fetch(healthUrl, { method: "GET" }).catch(() => undefined);
+  },
 };

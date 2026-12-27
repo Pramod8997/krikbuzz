@@ -354,11 +354,18 @@ function connectWs() {
 
   socket.onopen = () => {
     if (ws !== socket) return;
+    const isReconnect = reconnectAttempts > 0;
     openStableTimer = window.setTimeout(() => {
       reconnectAttempts = 0;
     }, 5000);
     sendPing();
     heartbeatTimer = window.setInterval(() => sendPing(), 15_000);
+    if ((isReconnect || state.matchesList.length <= 1) && navigator.onLine) {
+      void matchActions.refreshMatchesList();
+    }
+    if (isReconnect && navigator.onLine) {
+      void refreshSideData();
+    }
   };
 
   socket.onmessage = (ev) => {
